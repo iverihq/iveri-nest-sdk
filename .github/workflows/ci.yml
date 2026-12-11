@@ -29,6 +29,9 @@ jobs:
 
       - run: pnpm test
 
+      # Testcontainers: the runner has Docker.
+      - run: pnpm test:redis
+
       - run: pnpm lint
 
       - run: pnpm format:check

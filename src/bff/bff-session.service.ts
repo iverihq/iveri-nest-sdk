@@ -1,0 +1,422 @@
+import { randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import type { Maybe } from '@iveri/contracts';
+import type { AuthSession, LoginBody, Principal, RegisterShopperBody } from '@iveri/contracts/identity';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import type { Request, Response } from 'express';
+
+import { HeaderKey } from '../constant/header-key.constant.js';
+import { CorrelationIdService } from '../context/correlation-id.service.js';
+import { ServiceUnavailableException } from '../exception/service-unavailable.exception.js';
+import { UnauthenticatedException } from '../exception/unauthenticated.exception.js';
+
+import { readSessionId, serializeClearedSessionCookie, serializeSessionCookie } from './bff-cookie.util.js';
+import type { BffForwardedClient } from './bff-forwarded-client.interface.js';
+import { BffIdentityClient, buildForwardingHeaders, REJECTED } from './bff-identity.client.js';
+import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
+import type { BffSessionRecord } from './bff-session-record.interface.js';
+import { BffSessionStore } from './bff-session-store.service.js';
+import {
+    BFF_DEFAULT_REFRESH_SKEW_SECONDS,
+    BFF_REFRESH_POLL_INTERVAL_MS,
+    BFF_SESSION_ID_BYTES,
+    BFF_SESSION_MODULE_OPTIONS,
+    BFF_SESSION_REQUEST_PROPERTY,
+} from './bff.constant.js';
+
+/** What a request carries once its session has been loaded. */
+export interface BffLoadedSession {
+    sessionId: string;
+    record: BffSessionRecord;
+}
+
+/** A request this module has looked at. */
+export type BffRequest = Request & { [BFF_SESSION_REQUEST_PROPERTY]?: BffLoadedSession };
+
+/**
+ * A browser's session: sign-in, sign-out, who it is, and a valid access token for upstream calls.
+ *
+ * ## Refresh is single-flight per session, across replicas
+ *
+ * Identity rotates the refresh token on every use and treats a spent one as a leak, revoking
+ * every token the person holds. A page that fires four requests on an expired access token must
+ * therefore send **one** refresh, not four, and two BFF replicas must not each send one either.
+ *
+ * - **In process**, concurrent requests for one session share one promise.
+ * - **Across replicas**, a Redis lock (`SET NX PX`, a random token, released only by its holder)
+ *   lets one request refresh while the others wait and re-read the record.
+ * - **After taking the lock the record is read again.** The previous holder may have refreshed
+ *   while this request waited, and sending the refresh token it read before waiting would be
+ *   exactly the replay the lock exists to prevent.
+ *
+ * What this cannot prevent: identity rotating the pair and the answer being lost on the way back
+ * (a timeout after identity committed). The stored refresh token is then spent, the next attempt
+ * is a replay, and the person signs in again. The lock's TTL exceeds the identity timeout so the
+ * lock itself never causes that.
+ */
+@Injectable()
+export class BffSessionService {
+    private readonly logger = new Logger(BffSessionService.name);
+
+    /** Refreshes in flight in this process, by session id. */
+    private readonly refreshing = new Map<string, Promise<BffSessionRecord>>();
+
+    constructor(
+        @Inject(BFF_SESSION_MODULE_OPTIONS) private readonly options: BffSessionModuleOptions,
+        private readonly store: BffSessionStore,
+        private readonly identity: BffIdentityClient,
+        private readonly correlationIdService: CorrelationIdService,
+    ) {}
+
+    /**
+     * Signs in at identity, keeps the tokens, and sets the session cookie. Answers the principal,
+     * **never a token**.
+     *
+     * A session the browser already had is ended first, so signing in as somebody else on a
+     * shared computer never leaves the previous person's tokens behind, and an id planted before
+     * sign-in is never the one that ends up authenticated.
+     */
+    async signIn(request: Request, response: Response, body: LoginBody): Promise<Principal> {
+        return this.startSession(request, response, await this.identity.login(body, this.forwardedClient(request)));
+    }
+
+    /** Registers a self-service account (a shopper, a member) and signs it in. */
+    async register(request: Request, response: Response, body: RegisterShopperBody): Promise<Principal> {
+        return this.startSession(request, response, await this.identity.register(body, this.forwardedClient(request)));
+    }
+
+    /**
+     * Revokes the refresh token at identity, deletes the record and clears the cookie.
+     *
+     * Idempotent: no session is not an error. **An identity that cannot be reached does not stop
+     * the sign-out** — the record and the cookie go regardless, since that is what the person
+     * asked for and what this BFF controls; the refresh token is then left to expire unused.
+     */
+    async signOut(request: Request, response: Response): Promise<void> {
+        const sessionId = readSessionId(request.headers.cookie, this.options.cookie.name);
+
+        this.clearCookie(response);
+
+        if (!sessionId) {
+            return;
+        }
+
+        const record = await this.store.read(sessionId);
+
+        if (record) {
+            try {
+                await this.identity.logout(record.refreshToken, this.forwardedClient(request));
+            } catch (error: unknown) {
+                this.logger.warn({
+                    message: 'Could not revoke a refresh token at sign-out; the session is removed regardless',
+                    error: error instanceof Error ? error.message : 'unknown',
+                });
+            }
+        }
+
+        await this.store.remove(sessionId);
+    }
+
+    /**
+     * Who the session is, read live from identity and kept, so a renamed person or a confirmed
+     * address shows without signing in again. A 401 ends the session and clears the cookie.
+     */
+    async me(request: Request, response: Response): Promise<Principal> {
+        const session = await this.requireSessionClearingCookie(request, response);
+        const accessToken = (await this.freshRecord(request, session)).accessToken;
+        let principal = await this.identity.me(accessToken, this.forwardedClient(request));
+
+        if (principal === REJECTED) {
+            // A token identity no longer accepts before its expiry: minted before a signing key
+            // changed, say. One refresh, then the answer stands.
+            const refreshed = await this.refreshAfterRejection(request, accessToken);
+            principal = await this.identity.me(refreshed, this.forwardedClient(request));
+
+            if (principal === REJECTED) {
+                await this.endSession(request, response);
+                throw new UnauthenticatedException('The session has ended');
+            }
+        }
+
+        const latest = await this.requireSession(request);
+        const record = { ...latest.record, principal };
+
+        if (await this.store.replace(latest.sessionId, record)) {
+            this.remember(request, { sessionId: latest.sessionId, record });
+        }
+
+        return principal;
+    }
+
+    /**
+     * The session this request carries, loaded once per request. **401 when there is none**;
+     * 503 when Redis cannot say.
+     */
+    async requireSession(request: Request): Promise<BffLoadedSession> {
+        const loaded = (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY];
+
+        if (loaded) {
+            return loaded;
+        }
+
+        const sessionId = readSessionId(request.headers.cookie, this.options.cookie.name);
+        const record = sessionId ? await this.store.read(sessionId) : null;
+
+        if (!sessionId || !record) {
+            throw new UnauthenticatedException('Not signed in');
+        }
+
+        return this.remember(request, { sessionId, record });
+    }
+
+    /** {@link requireSession}, clearing a stale cookie on the way out of a 401. */
+    async requireSessionClearingCookie(request: Request, response: Response): Promise<BffLoadedSession> {
+        try {
+            return await this.requireSession(request);
+        } catch (error: unknown) {
+            if (
+                error instanceof UnauthenticatedException &&
+                request.headers.cookie?.includes(this.options.cookie.name)
+            ) {
+                this.clearCookie(response);
+            }
+
+            throw error;
+        }
+    }
+
+    /** The principal kept in the session, without asking identity. */
+    async principal(request: Request): Promise<Principal> {
+        return (await this.requireSession(request)).record.principal;
+    }
+
+    /** An access token valid for at least the configured skew, refreshing first if it is not. */
+    async getAccessToken(request: Request): Promise<string> {
+        return (await this.freshRecord(request, await this.requireSession(request))).accessToken;
+    }
+
+    /**
+     * For a 401 from upstream: refreshes **only if `rejectedAccessToken` is still the one stored**.
+     *
+     * If another request already replaced it, that newer token is the answer. Refreshing again
+     * would spend a refresh token for nothing, and comparing against "is it expired" instead would
+     * keep handing back the token that was just refused.
+     */
+    async refreshAfterRejection(request: Request, rejectedAccessToken: string): Promise<string> {
+        const session = await this.requireSession(request);
+
+        return (await this.refresh(request, session.sessionId, rejectedAccessToken)).accessToken;
+    }
+
+    /**
+     * The headers for a call to a service behind this BFF: the bearer from the session, the
+     * correlation id, and the browser's address and user agent. Spread them into the request.
+     */
+    async upstreamHeaders(request: Request): Promise<Record<string, string>> {
+        const accessToken = await this.getAccessToken(request);
+
+        return {
+            ...buildForwardingHeaders(this.forwardedClient(request)),
+            [HeaderKey.AUTHORIZATION]: `Bearer ${accessToken}`,
+        };
+    }
+
+    /**
+     * What this BFF says about the browser behind it.
+     *
+     * The address is `request.ip`, so it is only the browser's when this BFF's own `trust proxy`
+     * is set for whatever stands in front of it. The IPv4-mapped prefix is dropped so one browser
+     * is one address to identity, whichever socket family it arrived on.
+     */
+    forwardedClient(request: Request): BffForwardedClient {
+        const origin = request.headers.origin;
+
+        return {
+            address: request.ip?.replace(/^::ffff:/, '') ?? null,
+            userAgent: request.headers[HeaderKey.USER_AGENT] ?? null,
+            origin: typeof origin === 'string' && origin.length > 0 ? origin : null,
+            correlationId: this.correlationIdService.getCorrelationIdOrGenerate(),
+        };
+    }
+
+    clearCookie(response: Response): void {
+        response.append('Set-Cookie', serializeClearedSessionCookie(this.options.cookie));
+    }
+
+    private async startSession(request: Request, response: Response, session: AuthSession): Promise<Principal> {
+        const previous = readSessionId(request.headers.cookie, this.options.cookie.name);
+
+        if (previous) {
+            // The previous person's refresh token is not revoked here: a sign-in must not fail
+            // because identity could not be reached a second time. Its record goes, so nothing
+            // on this BFF can use it again, and it expires on its own at identity.
+            await this.store.remove(previous);
+        }
+
+        const sessionId = randomBytes(BFF_SESSION_ID_BYTES).toString('base64url');
+        const record: BffSessionRecord = {
+            principal: session.principal,
+            accessToken: session.tokens.accessToken,
+            refreshToken: session.tokens.refreshToken,
+            accessTokenExpiresAt: Date.now() + session.tokens.expiresInSeconds * 1_000,
+            signedInAt: new Date().toISOString(),
+        };
+
+        await this.store.create(sessionId, record);
+        response.append(
+            'Set-Cookie',
+            serializeSessionCookie(this.options.cookie, sessionId, this.options.sessionTtlSeconds),
+        );
+        this.remember(request, { sessionId, record });
+
+        return session.principal;
+    }
+
+    private async endSession(request: Request, response: Response): Promise<void> {
+        const loaded = (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY];
+
+        if (loaded) {
+            await this.store.remove(loaded.sessionId);
+            delete (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY];
+        }
+
+        this.clearCookie(response);
+    }
+
+    /** The loaded record, refreshed first when its access token is inside the skew. */
+    private async freshRecord(request: Request, session: BffLoadedSession): Promise<BffSessionRecord> {
+        if (this.isFresh(session.record)) {
+            return session.record;
+        }
+
+        return this.refresh(request, session.sessionId, session.record.accessToken);
+    }
+
+    private isFresh(record: BffSessionRecord): boolean {
+        const skewMs = (this.options.refresh.skewSeconds ?? BFF_DEFAULT_REFRESH_SKEW_SECONDS) * 1_000;
+
+        return record.accessTokenExpiresAt - skewMs > Date.now();
+    }
+
+    /**
+     * Replaces the session's tokens, unless somebody already replaced `staleAccessToken`.
+     * Concurrent callers in this process share one attempt.
+     */
+    private async refresh(request: Request, sessionId: string, staleAccessToken: string): Promise<BffSessionRecord> {
+        let attempt = this.refreshing.get(sessionId);
+
+        if (!attempt) {
+            attempt = this.refreshAcrossReplicas(request, sessionId, staleAccessToken).finally(() => {
+                this.refreshing.delete(sessionId);
+            });
+            this.refreshing.set(sessionId, attempt);
+        }
+
+        const record = await attempt;
+
+        this.remember(request, { sessionId, record });
+
+        return record;
+    }
+
+    private async refreshAcrossReplicas(
+        request: Request,
+        sessionId: string,
+        staleAccessToken: string,
+    ): Promise<BffSessionRecord> {
+        const deadline = Date.now() + this.options.refresh.waitMs;
+
+        for (;;) {
+            const lock = await this.store.tryLockRefresh(sessionId);
+
+            if (lock) {
+                try {
+                    return await this.refreshHoldingLock(request, sessionId, staleAccessToken);
+                } finally {
+                    await this.store.releaseRefreshLock(lock);
+                }
+            }
+
+            // Another request holds the lock. Its result lands in the record, so that is what
+            // is watched; the lock is tried again in case its holder died.
+            const replaced = await this.replacedRecord(sessionId, staleAccessToken);
+
+            if (replaced) {
+                return replaced;
+            }
+
+            if (Date.now() >= deadline) {
+                throw new ServiceUnavailableException('The session could not be refreshed in time', {
+                    reason: 'session-refresh',
+                });
+            }
+
+            await sleep(BFF_REFRESH_POLL_INTERVAL_MS);
+        }
+    }
+
+    private async refreshHoldingLock(
+        request: Request,
+        sessionId: string,
+        staleAccessToken: string,
+    ): Promise<BffSessionRecord> {
+        // Read again under the lock: the previous holder may have refreshed while this request
+        // waited, and the refresh token read before waiting is then already spent.
+        const current = await this.store.read(sessionId);
+
+        if (!current) {
+            throw new UnauthenticatedException('The session has ended');
+        }
+
+        if (current.accessToken !== staleAccessToken && this.isFresh(current)) {
+            return current;
+        }
+
+        const tokens = await this.identity.refresh(current.refreshToken, this.forwardedClient(request));
+
+        if (tokens === REJECTED) {
+            // Spent, revoked or expired: nothing can save this session. If identity saw a replay
+            // it has already revoked every token the person holds, and this record is one of them.
+            await this.store.remove(sessionId);
+            delete (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY];
+            this.logger.warn({ message: 'Identity refused a session refresh token; the session is ended' });
+
+            throw new UnauthenticatedException('The session has ended');
+        }
+
+        const record: BffSessionRecord = {
+            ...current,
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            accessTokenExpiresAt: Date.now() + tokens.expiresInSeconds * 1_000,
+        };
+
+        if (!(await this.store.replace(sessionId, record))) {
+            // Signed out while the refresh was in flight. The new pair is revoked rather than
+            // left alive with nobody holding it.
+            await this.identity.logout(tokens.refreshToken, this.forwardedClient(request)).catch(() => undefined);
+
+            throw new UnauthenticatedException('The session has ended');
+        }
+
+        return record;
+    }
+
+    /** The stored record, if it no longer holds `staleAccessToken` and is fresh. */
+    private async replacedRecord(sessionId: string, staleAccessToken: string): Promise<Maybe<BffSessionRecord>> {
+        const record = await this.store.read(sessionId);
+
+        if (!record) {
+            throw new UnauthenticatedException('The session has ended');
+        }
+
+        return record.accessToken !== staleAccessToken && this.isFresh(record) ? record : null;
+    }
+
+    private remember(request: Request, session: BffLoadedSession): BffLoadedSession {
+        (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY] = session;
+
+        return session;
+    }
+}

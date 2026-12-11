@@ -786,6 +786,115 @@ is live. Extracted from `hr-api`, the first product that enforced, before seven 
   product's company key can never hold `platform:licence:check`, and a different key means a different cache.
 - **Its own entry point** for the reason `/service-token` has one: `@nestjs/axios` and `axios` are optional peers.
 
+## `@iveri/nest-sdk/bff` — a browser's session, held by its backend-for-frontend
+
+Every Iveri client gets its own BFF (`gym-web` → `gym-web-bff`); the plan is
+`iveri-infra/docs/bff-plan.md`. This entry point is what a **browser** BFF shares: the browser
+holds an opaque session id in an httpOnly cookie, and the access and refresh tokens live in
+Redis. A phone app's BFF passes the app's bearer through and needs none of it.
+
+```ts
+// app.module.ts
+imports: [
+    RedisModule.forRootAsync({ inject: [ConfigService], useFactory: (c) => ({ url: c.get('REDIS_URL') }) }),
+    BffSessionModule.forRootAsync({
+        inject: [ConfigService],
+        useFactory: (configService: ConfigService<AppEnvConfig, true>) => ({
+            namespace: 'gym-web-bff',
+            identityApiUrl: configService.get('IDENTITY_API_URL', { infer: true }),
+            identityTimeoutMs: configService.get('IDENTITY_TIMEOUT_MS', { infer: true }),
+            sessionTtlSeconds: configService.get('BFF_SESSION_TTL_SECONDS', { infer: true }),
+            cookie: {
+                name: configService.get('BFF_SESSION_COOKIE_NAME', { infer: true }), // __Host-gym_web in production
+                secure: configService.get('BFF_SESSION_COOKIE_SECURE', { infer: true }), // false only on local http
+            },
+            refresh: { lockTtlMs: 10_000, waitMs: 8_000 }, // lockTtlMs > identityTimeoutMs, enforced
+            allowedOrigins: toEnvList(configService.get('CORS_ORIGINS', { infer: true })), // never empty, enforced
+        }),
+    }),
+],
+providers: [
+    { provide: APP_GUARD, useClass: BffCsrfGuard }, // first: a forged request costs no Redis read
+    { provide: APP_GUARD, useClass: BffSessionGuard }, // every route not @Public() needs a session
+],
+
+// auth/auth.module.ts — the routes, listed by the BFF so they are visible in it
+@Module({ controllers: [BffSessionController, BffRegistrationController /* only where people register */] })
+```
+
+```ts
+// main.ts: the same origins for CORS, credentials on, the CSRF header allowed
+app.enableCors({ origin: allowedOrigins, credentials: true, allowedHeaders: ['content-type', BFF_CSRF_HEADER] });
+app.set('trust proxy', trustedProxies); // so request.ip is the browser behind your own balancer
+```
+
+**Routes** (under the BFF's prefix; every answer is a `Principal` from `@iveri/contracts/identity`,
+never a token):
+
+| Route                                                  | Body                  | Answer                                                       |
+| ------------------------------------------------------ | --------------------- | ------------------------------------------------------------ |
+| `POST /session/sign-in`                                | `LoginBody`           | 200 principal, sets the cookie                               |
+| `POST /session/register` (`BffRegistrationController`) | `RegisterShopperBody` | 201 principal, sets the cookie                               |
+| `POST /session/sign-out`                               | none                  | 204, clears the cookie; 204 with no session too              |
+| `GET /session/me`                                      | none                  | 200 principal read live from identity, 401 without a session |
+
+Identity's 4xx pass through as `UpstreamRefusalException` with identity's code, message and
+`details` (`details.reason` included); 5xx and timeouts are the BFF's 502 and 503.
+
+**Calling a service** from a BFF handler:
+
+```ts
+const response = await firstValueFrom(
+    this.httpService.get(`${gymApiUrl}/api/v1/me/bookings`, {
+        headers: await this.sessionService.upstreamHeaders(request), // bearer, correlation id, X-Forwarded-For, user agent
+        validateStatus: () => true,
+    }),
+);
+if (response.status === 401) {
+    // Refused before its expiry: refresh once, only if that token is still the stored one, and retry.
+    await this.sessionService.refreshAfterRejection(request, rejectedToken);
+}
+if (response.status >= 400 && response.status < 500)
+    throw UpstreamRefusalException.fromResponse(response.status, response.data);
+```
+
+`BffSessionService` also has `getAccessToken(request)`, `principal(request)` (the stored one, no
+identity call), `requireSession(request)` and `forwardedClient(request)`.
+
+The decisions:
+
+- **The cookie** is `HttpOnly; SameSite=Lax; Path=/; Max-Age=<session>`, `Secure` unless turned off
+  for local http, no `Domain`. Its value is 32 random bytes, base64url; anything else in it is
+  treated as no cookie and never becomes a Redis key. A sign-in ends any session the browser
+  already had and always mints a new id.
+- **The session is absolute**: `sessionTtlSeconds` from sign-in, for the cookie and the record. A
+  refresh writes with `KEEPTTL XX`, so it neither extends a session nor brings back one that was
+  signed out while it ran. Keep it at or below identity's `REFRESH_TOKEN_TTL_DAYS`.
+- **The store fails closed**, the opposite of the rate limiter: Redis unreachable is a 503, never
+  "signed in" and never "signed out". The module refuses to start without a Redis URL.
+- **Refresh is single-flight per session, in process and across replicas.** Identity rotates the
+  refresh token on use and revokes every token the person holds when a spent one comes back, so
+  two concurrent refreshes must never both send it. Concurrent requests in one process share a
+  promise; across replicas a `SET NX PX` lock with a random token (released by a compare-and-delete
+  script, only by its holder) lets one refresh while the others re-read the record. The record is
+  **read again after the lock is taken**. The lock outlives the identity timeout, enforced at boot.
+  `bff-session.redis.spec.ts` sends four concurrent requests through two replicas with an expired
+  token and sees one refresh; it fails with the lock disabled.
+- **CSRF is an origin allowlist plus a required header** (`X-Iveri-Csrf: 1`) on every unsafe
+  method, sign-in included (login CSRF). `Origin`, else the `Referer`'s origin; neither is a
+  refusal. The header forces a CORS preflight that a foreign origin fails and that a form cannot
+  send; it also covers a sibling subdomain, which `SameSite=Lax` treats as the same site. No token
+  state, nothing for the SPA to read. `@SkipCsrf()` exists for a route no browser posts to.
+- **`X-Forwarded-For` is one address, `request.ip`**, never the chain the browser sent: an
+  appended client header would let a browser pick its own rate-limit bucket at identity, which
+  honours it only from `TRUSTED_PROXY_CIDRS`.
+- **Its own entry point** because `@nestjs/axios` and `axios` are optional peers. It also needs
+  `@iveri/contracts` 0.136.0 or later (`RegisterShopperBody`).
+
+Tests: `pnpm test` runs the unit specs; `pnpm test:redis` starts Redis in Testcontainers for
+`*.redis.spec.ts` (a real Nest app with two replicas: cookie flags, CSRF through the guard,
+single-flight refresh, the lock's holder rule, 503 once Redis stops).
+
 ## `outbox/` — claim, publish, retry, dead-letter
 
 ```ts
