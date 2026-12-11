@@ -24,6 +24,10 @@
       "types": "./dist/e2e/index.d.ts",
       "default": "./dist/e2e/index.js"
     },
+    "./bff": {
+      "types": "./dist/bff/index.d.ts",
+      "default": "./dist/bff/index.js"
+    },
     "./licence": {
       "types": "./dist/licence/index.d.ts",
       "default": "./dist/licence/index.js"
@@ -50,7 +54,8 @@
     "clean": "rimraf dist",
     "build": "pnpm clean && tsc -p tsconfig.build.json && node scripts/verify-entry-points.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --project unit",
+    "test:redis": "vitest run --project redis",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
@@ -101,7 +106,7 @@
   },
   "devDependencies": {
     "@aws-sdk/client-s3": "^3.1163.0",
-    "@iveri/contracts": "^0.97.0",
+    "@iveri/contracts": "^0.169.0",
     "@iveri/eslint-config": "^0.2.3",
     "@iveri/prettier-config": "^0.1.0",
     "@iveri/tsconfig": "^0.2.1",
@@ -110,6 +115,7 @@
     "@nestjs/config": "^12.1.1",
     "@nestjs/core": "^12.4.0",
     "@nestjs/jwt": "^12.0.4",
+    "@nestjs/platform-express": "^12.6.3",
     "@nestjs/swagger": "^12.1.1",
     "@nestjs/testing": "^12.4.0",
     "@nestjs/typeorm": "^12.0.3",
