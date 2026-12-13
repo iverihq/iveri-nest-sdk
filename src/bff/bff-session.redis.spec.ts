@@ -1,10 +1,24 @@
 import type { AuthSession, AuthTokens, Principal } from '@iveri/contracts/identity';
-import { type INestApplication, Module, ValidationPipe } from '@nestjs/common';
+import {
+    Body,
+    Controller,
+    HttpCode,
+    HttpStatus,
+    type INestApplication,
+    Module,
+    Post,
+    Req,
+    Res,
+    ValidationPipe,
+} from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { RedisContainer, type StartedRedisContainer } from '@testcontainers/redis';
+import { IsNotEmpty, IsString } from 'class-validator';
+import type { Request, Response as ExpressResponse } from 'express';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { Public } from '../auth/public.decorator.js';
 import { E2E_REDIS_IMAGE } from '../e2e/e2e.constant.js';
 import { GlobalExceptionFilter } from '../exception/global-exception.filter.js';
 import { RedisModule } from '../redis/redis.module.js';
@@ -43,6 +57,8 @@ const PRINCIPAL = {
 } as unknown as Principal;
 
 class FakeIdentity {
+    loginCalls = 0;
+    invitationCalls = 0;
     refreshCalls = 0;
     replays = 0;
     private generation = 0;
@@ -62,12 +78,20 @@ class FakeIdentity {
 
     async login(): Promise<AuthSession> {
         await Promise.resolve();
+        this.loginCalls += 1;
 
         return { principal: PRINCIPAL, tokens: this.issue() };
     }
 
     async register(): Promise<AuthSession> {
         return this.login();
+    }
+
+    async acceptInvitation(): Promise<AuthSession> {
+        await Promise.resolve();
+        this.invitationCalls += 1;
+
+        return { principal: PRINCIPAL, tokens: this.issue() };
     }
 
     async refresh(refreshToken: string): Promise<AuthTokens | typeof REJECTED> {
@@ -95,6 +119,33 @@ class FakeIdentity {
     }
 }
 
+class AcceptInvitationBodyDto {
+    @IsString()
+    @IsNotEmpty()
+    invitationToken: string;
+
+    @IsString()
+    @IsNotEmpty()
+    password: string;
+}
+
+/** A BFF's own account route, as hr-web-bff mounts one, calling the session service. */
+@Controller('account')
+class InvitationController {
+    constructor(private readonly sessionService: BffSessionService) {}
+
+    @Public()
+    @Post('accept-invitation')
+    @HttpCode(HttpStatus.OK)
+    async accept(
+        @Req() request: Request,
+        @Res({ passthrough: true }) response: ExpressResponse,
+        @Body() body: AcceptInvitationBodyDto,
+    ): Promise<Principal> {
+        return this.sessionService.acceptInvitation(request, response, body);
+    }
+}
+
 const options = (redisUrl: string): BffSessionModuleOptions & { redisUrl: string } => ({
     redisUrl,
     namespace: 'test-web-bff',
@@ -108,7 +159,7 @@ const options = (redisUrl: string): BffSessionModuleOptions & { redisUrl: string
 
 /** One BFF replica: its own Nest app, its own Redis connection, the shared fake identity. */
 const startReplica = async (redisUrl: string, identity: FakeIdentity): Promise<INestApplication> => {
-    @Module({ controllers: [BffSessionController, BffRegistrationController] })
+    @Module({ controllers: [BffSessionController, BffRegistrationController, InvitationController] })
     class SessionRoutesModule {}
 
     const moduleRef = await Test.createTestingModule({
@@ -251,6 +302,58 @@ describe('BffSessionModule against a real Redis', () => {
             const response = await post(`${await baseUrl(first)}/session/sign-in`, browserHeaders, SIGN_IN);
 
             expect(response.status).toBe(200);
+        });
+    });
+
+    describe('accepting an invitation', () => {
+        const INVITATION = { invitationToken: 'invite-token', password: 'a new password' };
+
+        it('signs the invitee in with the session identity issued, and never a second time', async () => {
+            const response = await post(
+                `${await baseUrl(first)}/account/accept-invitation`,
+                browserHeaders,
+                INVITATION,
+            );
+            const setCookie = response.headers.get('set-cookie') ?? '';
+            const cookie = setCookie.split(';')[0] ?? '';
+
+            expect(response.status).toBe(200);
+            expect(setCookie).toMatch(/^test_web=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=3600; HttpOnly; SameSite=Lax$/);
+            await expect(response.text()).resolves.not.toMatch(/access-|refresh-/);
+            expect(identity.invitationCalls).toBe(1);
+            expect(identity.loginCalls).toBe(0);
+            expect((await fetch(`${await baseUrl(second)}/session/me`, { headers: { cookie } })).status).toBe(200);
+        });
+
+        it('ends the session the browser already had', async () => {
+            const previous = await signIn();
+            const response = await post(
+                `${await baseUrl(first)}/account/accept-invitation`,
+                {
+                    ...browserHeaders,
+                    cookie: previous,
+                },
+                INVITATION,
+            );
+            const cookie = (response.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+
+            expect(cookie).not.toBe(previous);
+            expect((await fetch(`${await baseUrl(second)}/session/me`, { headers: { cookie: previous } })).status).toBe(
+                401,
+            );
+            expect((await fetch(`${await baseUrl(second)}/session/me`, { headers: { cookie } })).status).toBe(200);
+        });
+
+        it('is refused from another origin before identity is asked', async () => {
+            const response = await post(
+                `${await baseUrl(first)}/account/accept-invitation`,
+                { origin: 'https://evil.example.com', [BFF_CSRF_HEADER]: '1' },
+                INVITATION,
+            );
+
+            expect(response.status).toBe(403);
+            expect(response.headers.get('set-cookie')).toBeNull();
+            expect(identity.invitationCalls).toBe(0);
         });
     });
 

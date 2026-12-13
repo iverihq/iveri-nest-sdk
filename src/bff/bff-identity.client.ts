@@ -1,5 +1,12 @@
 import type { Maybe } from '@iveri/contracts';
-import type { AuthSession, AuthTokens, LoginBody, Principal, RegisterShopperBody } from '@iveri/contracts/identity';
+import type {
+    AcceptInvitationBody,
+    AuthSession,
+    AuthTokens,
+    LoginBody,
+    Principal,
+    RegisterShopperBody,
+} from '@iveri/contracts/identity';
 import { HttpService } from '@nestjs/axios';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { AxiosResponse, Method } from 'axios';
@@ -42,13 +49,24 @@ export class BffIdentityClient {
     async login(body: LoginBody, client: BffForwardedClient): Promise<AuthSession> {
         const response = await this.send('POST', '/api/v1/auth/login', client, { data: body });
 
-        return narrowSession(this.expectSuccess(response));
+        return narrowIdentitySession(this.expectSuccess(response));
     }
 
     async register(body: RegisterShopperBody, client: BffForwardedClient): Promise<AuthSession> {
         const response = await this.send('POST', '/api/v1/auth/register', client, { data: body });
 
-        return narrowSession(this.expectSuccess(response));
+        return narrowIdentitySession(this.expectSuccess(response));
+    }
+
+    /**
+     * Redeems an invitation: identity sets the invitee's first password, activates the membership
+     * and answers **with a session of its own**, which the caller adopts rather than signing in a
+     * second time with the password just chosen.
+     */
+    async acceptInvitation(body: AcceptInvitationBody, client: BffForwardedClient): Promise<AuthSession> {
+        const response = await this.send('POST', '/api/v1/auth/accept-invitation', client, { data: body });
+
+        return narrowIdentitySession(this.expectSuccess(response));
     }
 
     /**
@@ -173,7 +191,11 @@ const narrowPrincipal = (body: unknown): Principal => {
     return body as unknown as Principal;
 };
 
-const narrowSession = (body: unknown): AuthSession => {
+/**
+ * An identity `AuthSession`, narrowed field by field, never cast: a principal and a usable pair. A
+ * body that is not one is identity failing (502), never a session started with half of one.
+ */
+export const narrowIdentitySession = (body: unknown): AuthSession => {
     const session: Maybe<Record<string, unknown>> = isObject(body) ? body : null;
 
     return { principal: narrowPrincipal(session?.principal), tokens: narrowTokens(session?.tokens) };
