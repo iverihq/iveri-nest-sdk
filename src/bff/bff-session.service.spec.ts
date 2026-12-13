@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { CorrelationIdService } from '../context/correlation-id.service.js';
+import { ExternalServiceException } from '../exception/external-service.exception.js';
 import { UnauthenticatedException } from '../exception/unauthenticated.exception.js';
 
 import type { BffIdentityClient } from './bff-identity.client.js';
@@ -71,6 +72,8 @@ class MemoryStore {
 
 /** Identity as the BFF sees it: rotates on refresh, and treats a spent refresh token as a replay. */
 class FakeIdentity {
+    loginCalls = 0;
+    invitationCalls = 0;
     refreshCalls = 0;
     replays = 0;
     private generation = 0;
@@ -90,6 +93,15 @@ class FakeIdentity {
 
     async login(): Promise<AuthSession> {
         await Promise.resolve();
+        this.loginCalls += 1;
+
+        return { principal: PRINCIPAL, tokens: this.issue() };
+    }
+
+    /** Identity answers an accepted invitation with a session of its own, as a login would. */
+    async acceptInvitation(): Promise<AuthSession> {
+        await Promise.resolve();
+        this.invitationCalls += 1;
 
         return { principal: PRINCIPAL, tokens: this.issue() };
     }
@@ -304,5 +316,75 @@ describe('BffSessionService', () => {
         expect(store.records.size).toBe(0);
         expect(response.cookies).toEqual(['gym_web=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure']);
         await expect(identity.refresh('refresh-1')).resolves.toBe(REJECTED);
+    });
+
+    describe('adopting a session identity issued', () => {
+        const INVITATION = { invitationToken: 'invite-token', password: 'a new password' };
+
+        it('accepts an invitation with one identity session and no second sign-in', async () => {
+            const response = fakeResponse();
+            const principal = await replica(store, identity).acceptInvitation(requestWith(), response, INVITATION);
+
+            expect(principal).toBe(PRINCIPAL);
+            expect(JSON.stringify(principal)).not.toMatch(/access-|refresh-/);
+            expect(identity.invitationCalls).toBe(1);
+            expect(identity.loginCalls).toBe(0);
+            expect(response.cookies[0]).toMatch(
+                /^gym_web=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=3600; HttpOnly; SameSite=Lax; Secure$/,
+            );
+            const [record] = [...store.records.values()].map((raw) => JSON.parse(raw) as BffSessionRecord);
+            expect(record).toMatchObject({ accessToken: 'access-1', refreshToken: 'refresh-1' });
+        });
+
+        it('keeps the adopted session working: its refresh token is the one identity issued', async () => {
+            const response = fakeResponse();
+            await replica(store, identity).acceptInvitation(requestWith(), response, INVITATION);
+            expireAccessToken();
+
+            await expect(replica(store, identity).getAccessToken(requestWith(cookieFrom(response)))).resolves.toBe(
+                'access-2',
+            );
+            expect(identity.replays).toBe(0);
+        });
+
+        it('ends a session the browser already had and mints a new id', async () => {
+            const previous = await signIn();
+            const response = fakeResponse();
+
+            await replica(store, identity).acceptInvitation(requestWith(previous), response, INVITATION);
+
+            expect(store.records.size).toBe(1);
+            expect(cookieFrom(response)).not.toBe(previous);
+            await expect(replica(store, identity).getAccessToken(requestWith(previous))).rejects.toBeInstanceOf(
+                UnauthenticatedException,
+            );
+        });
+
+        it('adopts a session from another identity route under the same rules', async () => {
+            const response = fakeResponse();
+            const principal = await replica(store, identity).adoptIdentitySession(requestWith(), response, {
+                principal: PRINCIPAL,
+                tokens: { accessToken: 'access-x', refreshToken: 'refresh-x', expiresInSeconds: 900 },
+            });
+
+            expect(principal).toBe(PRINCIPAL);
+            await expect(replica(store, identity).getAccessToken(requestWith(cookieFrom(response)))).resolves.toBe(
+                'access-x',
+            );
+        });
+
+        it('refuses something that is not a session, and starts nothing', async () => {
+            const response = fakeResponse();
+            const broken = {
+                principal: PRINCIPAL,
+                tokens: { accessToken: 'access-x', refreshToken: '', expiresInSeconds: 900 },
+            };
+
+            await expect(
+                replica(store, identity).adoptIdentitySession(requestWith(), response, broken),
+            ).rejects.toBeInstanceOf(ExternalServiceException);
+            expect(store.records.size).toBe(0);
+            expect(response.cookies).toHaveLength(0);
+        });
     });
 });

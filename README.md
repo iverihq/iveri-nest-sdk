@@ -861,6 +861,31 @@ if (response.status >= 400 && response.status < 500)
 `BffSessionService` also has `getAccessToken(request)`, `principal(request)` (the stored one, no
 identity call), `requireSession(request)` and `forwardedClient(request)`.
 
+**A session identity has just issued is adopted, never signed in again.** Identity answers some
+routes with a session of their own; accepting an invitation is one. A BFF that signed in a second
+time with the password just chosen made two identity sessions for one person and had to revoke the
+first. Instead:
+
+```ts
+// the BFF's own public route, e.g. POST /account/accept-invitation in hr-web-bff
+acceptInvitation(@Req() request, @Res({ passthrough: true }) response, @Body() body: AcceptInvitationInputDto) {
+    return this.sessionService.acceptInvitation(request, response, body); // one identity call, then the cookie
+}
+```
+
+`acceptInvitation(request, response, body)` posts `AcceptInvitationBody` to identity's
+`/auth/accept-invitation` and starts the session from its answer. For any other identity route that
+answers with tokens, `adoptIdentitySession(request, response, authSession)` does the same with an
+`AuthSession` the BFF received **from identity over its own call** (never from a request body, which
+would let a browser plant a session). Both follow a sign-in's rules exactly: a new random id, the
+cookie and the record with the session's lifetime, the principal in the answer and no token, and any
+session the browser already had ended first. The session is narrowed again
+(`narrowIdentitySession`), so an answer without a usable pair is a 502, not a session that fails at
+its first refresh. No route is mounted for it: the page that accepts an invitation is one product's
+(hr-web today, identity's `ACCEPT_INVITATION_URL`), so its BFF keeps the route beside its other
+account screens. A password reset is not one of these routes: identity answers it with 204 and
+revokes every token the person holds, so the person signs in once afterwards.
+
 The decisions:
 
 - **The cookie** is `HttpOnly; SameSite=Lax; Path=/; Max-Age=<session>`, `Secure` unless turned off
@@ -893,7 +918,8 @@ The decisions:
 
 Tests: `pnpm test` runs the unit specs; `pnpm test:redis` starts Redis in Testcontainers for
 `*.redis.spec.ts` (a real Nest app with two replicas: cookie flags, CSRF through the guard,
-single-flight refresh, the lock's holder rule, 503 once Redis stops).
+single-flight refresh, the lock's holder rule, an invitation adopted with no second sign-in, 503 once
+Redis stops).
 
 ## `outbox/` — claim, publish, retry, dead-letter
 

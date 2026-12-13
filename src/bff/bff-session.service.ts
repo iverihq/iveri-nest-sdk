@@ -2,7 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { Maybe } from '@iveri/contracts';
-import type { AuthSession, LoginBody, Principal, RegisterShopperBody } from '@iveri/contracts/identity';
+import type {
+    AcceptInvitationBody,
+    AuthSession,
+    LoginBody,
+    Principal,
+    RegisterShopperBody,
+} from '@iveri/contracts/identity';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { Request, Response } from 'express';
 
@@ -13,7 +19,7 @@ import { UnauthenticatedException } from '../exception/unauthenticated.exception
 
 import { readSessionId, serializeClearedSessionCookie, serializeSessionCookie } from './bff-cookie.util.js';
 import type { BffForwardedClient } from './bff-forwarded-client.interface.js';
-import { BffIdentityClient, buildForwardingHeaders, REJECTED } from './bff-identity.client.js';
+import { BffIdentityClient, buildForwardingHeaders, narrowIdentitySession, REJECTED } from './bff-identity.client.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import type { BffSessionRecord } from './bff-session-record.interface.js';
 import { BffSessionStore } from './bff-session-store.service.js';
@@ -84,6 +90,36 @@ export class BffSessionService {
     /** Registers a self-service account (a shopper, a member) and signs it in. */
     async register(request: Request, response: Response, body: RegisterShopperBody): Promise<Principal> {
         return this.startSession(request, response, await this.identity.register(body, this.forwardedClient(request)));
+    }
+
+    /**
+     * Redeems an invitation at identity and **adopts the session identity answers with**: one
+     * identity session, and no second sign-in with the password the person has just chosen.
+     * Identity's refusals (a used or expired link, a weak password) pass through with their
+     * `details.reason`.
+     */
+    async acceptInvitation(request: Request, response: Response, body: AcceptInvitationBody): Promise<Principal> {
+        return this.startSession(
+            request,
+            response,
+            await this.identity.acceptInvitation(body, this.forwardedClient(request)),
+        );
+    }
+
+    /**
+     * Starts the browser's session from an `AuthSession` identity has just issued to this BFF on
+     * another route, under exactly the rules of a sign-in: a new random id, the cookie with the
+     * session's lifetime, the tokens in Redis and never in the answer, and any session the browser
+     * already had ended first.
+     *
+     * For an identity route that answers with tokens and that this module does not call itself.
+     * The session must come **from identity, over this BFF's own call** — never from a request
+     * body, which would let a browser plant a session. It is narrowed again here, so a body that is
+     * not one (no refresh token, a principal without a tenant) is a 502 rather than a session that
+     * fails at its first refresh.
+     */
+    async adoptIdentitySession(request: Request, response: Response, session: AuthSession): Promise<Principal> {
+        return this.startSession(request, response, narrowIdentitySession(session));
     }
 
     /**
