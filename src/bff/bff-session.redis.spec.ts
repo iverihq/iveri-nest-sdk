@@ -1,5 +1,6 @@
 import { ErrorCode } from '@iveri/contracts';
-import type { AuthSession, AuthTokens, Principal } from '@iveri/contracts/identity';
+import type { AuthSession, AuthTokens, LoginResult, Principal } from '@iveri/contracts/identity';
+import { TwoFactorMethod } from '@iveri/contracts/identity';
 import {
     Body,
     Controller,
@@ -26,7 +27,7 @@ import { RedisModule } from '../redis/redis.module.js';
 import { RedisService } from '../redis/redis.service.js';
 
 import { BffCsrfGuard } from './bff-csrf.guard.js';
-import { BffIdentityClient, type BffIdentitySignIn, REJECTED } from './bff-identity.client.js';
+import { BffIdentityClient, REJECTED } from './bff-identity.client.js';
 import type { BffRelayedAnswer, BffSignInAnswer } from './bff-pending-sign-in.interface.js';
 import { BffRegistrationController } from './bff-registration.controller.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
@@ -84,7 +85,7 @@ class FakeIdentity {
     twoFactorCompletions = 0;
     relayedBearers: string[] = [];
 
-    async login(): Promise<BffIdentitySignIn> {
+    async login(): Promise<LoginResult> {
         await Promise.resolve();
         this.loginCalls += 1;
 
@@ -92,7 +93,7 @@ class FakeIdentity {
             return {
                 twoFactor: {
                     challengeId: 'challenge-secret',
-                    methods: ['totp', 'recovery-code'],
+                    methods: [TwoFactorMethod.TOTP, TwoFactorMethod.RECOVERY_CODE],
                     expiresAt: new Date(Date.now() + 300_000).toISOString(),
                 },
             };
@@ -126,11 +127,11 @@ class FakeIdentity {
         return { status: 200, body: { totp: true, email: false, recoveryCodesLeft: 10 } };
     }
 
-    async register(): Promise<BffIdentitySignIn> {
+    async register(): Promise<LoginResult> {
         return this.login();
     }
 
-    async acceptInvitation(): Promise<BffIdentitySignIn> {
+    async acceptInvitation(): Promise<LoginResult> {
         await Promise.resolve();
         this.invitationCalls += 1;
 
@@ -401,7 +402,7 @@ describe('BffSessionModule against a real Redis', () => {
     });
 
     describe('two-factor sign-in', () => {
-        const STEP = { method: 'totp', code: '123456' };
+        const STEP = { method: TwoFactorMethod.TOTP, code: '123456' };
 
         /** The password step, answering the pre-session cookie as `name=value`. */
         const firstStep = async (): Promise<{ response: Response; pending: string }> => {
@@ -417,7 +418,10 @@ describe('BffSessionModule against a real Redis', () => {
 
             expect(response.status).toBe(200);
             expect(JSON.parse(body)).toEqual({
-                twoFactor: { methods: ['totp', 'recovery-code'], expiresAt: expect.any(String) },
+                twoFactor: {
+                    methods: [TwoFactorMethod.TOTP, TwoFactorMethod.RECOVERY_CODE],
+                    expiresAt: expect.any(String),
+                },
             });
             expect(body).not.toContain('challenge-secret');
             expect(response.headers.get('set-cookie')).toMatch(
@@ -465,7 +469,7 @@ describe('BffSessionModule against a real Redis', () => {
             const wrong = await post(
                 `${await baseUrl(first)}/session/sign-in/two-factor`,
                 { ...browserHeaders, cookie: pending },
-                { method: 'totp', code: '000000' },
+                { method: TwoFactorMethod.TOTP, code: '000000' },
             );
 
             expect(wrong.status).toBe(401);

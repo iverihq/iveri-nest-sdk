@@ -5,12 +5,17 @@ import type { Request, Response } from 'express';
 
 import { Public } from '../auth/public.decorator.js';
 
-import type { BffSignInAnswer, BffTwoFactorEnrollmentConfirmed } from './bff-pending-sign-in.interface.js';
+import type {
+    BffSignInAnswer,
+    BffTwoFactorEnrollmentConfirmed,
+    BffTwoFactorEnrollmentEmailEnabled,
+} from './bff-pending-sign-in.interface.js';
 import { sendRelayedAnswer } from './bff-relayed-answer.util.js';
 import { BffSessionService } from './bff-session.service.js';
 import { BffTwoFactorService } from './bff-two-factor.service.js';
 import { BffSignInInputDto } from './dto/bff-sign-in.input.dto.js';
 import { BffTwoFactorConfirmInputDto } from './dto/bff-two-factor-confirm.input.dto.js';
+import { BffTwoFactorEmailCodeInputDto } from './dto/bff-two-factor-email-code.input.dto.js';
 import { BffTwoFactorPasswordCodeInputDto } from './dto/bff-two-factor-password-code.input.dto.js';
 import { BffTwoFactorPasswordInputDto } from './dto/bff-two-factor-password.input.dto.js';
 import { BffTwoFactorSetupInputDto } from './dto/bff-two-factor-setup.input.dto.js';
@@ -87,8 +92,9 @@ export class BffSessionController {
     async sendTwoFactorEmailCode(
         @Req() request: Request,
         @Res({ passthrough: true }) response: Response,
+        @Body() body: BffTwoFactorEmailCodeInputDto,
     ): Promise<void> {
-        await this.twoFactorService.sendEmailCode(request, response);
+        await this.twoFactorService.sendEmailCode(request, response, body);
     }
 
     @ApiOperation({
@@ -131,6 +137,26 @@ export class BffSessionController {
         response.setHeader('Cache-Control', 'no-store');
 
         return this.twoFactorService.enrollmentConfirmTotp(request, response, body);
+    }
+
+    @ApiOperation({
+        summary: 'Sign in: turn email codes on',
+        description:
+            'Turns email codes on while signing in, answering the recovery codes. No session follows: the person ' +
+            'signs in again and is asked for an emailed code.',
+    })
+    @ApiOkResponse({ description: '`{ recoveryCodes }`' })
+    @Public()
+    @Post('sign-in/two-factor-enrollment/email')
+    @HttpCode(HttpStatus.OK)
+    async enrollmentEnableEmail(
+        @Req() request: Request,
+        @Res({ passthrough: true }) response: Response,
+        @Body() body: BffTwoFactorSetupInputDto,
+    ): Promise<BffTwoFactorEnrollmentEmailEnabled> {
+        response.setHeader('Cache-Control', 'no-store');
+
+        return this.twoFactorService.enrollmentEnableEmail(request, response, body);
     }
 
     @ApiOperation({
@@ -210,6 +236,20 @@ export class BffSessionController {
         @Body() body: BffTwoFactorPasswordCodeInputDto,
     ): Promise<void> {
         sendRelayedAnswer(response, await this.twoFactorService.relaySettings(request, 'DELETE', '/email', body));
+    }
+
+    @ApiOperation({
+        summary: 'Email me a code',
+        description:
+            'Emails a code for turning a method off or replacing recovery codes, for a person with email codes.',
+    })
+    @Post('two-factor/email-code')
+    async sendOwnEmailCode(
+        @Req() request: Request,
+        @Res() response: Response,
+        @Body() body: BffTwoFactorEmailCodeInputDto,
+    ): Promise<void> {
+        sendRelayedAnswer(response, await this.twoFactorService.relaySettings(request, 'POST', '/email-code', body));
     }
 
     @ApiOperation({

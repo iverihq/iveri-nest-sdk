@@ -1,3 +1,4 @@
+import { TwoFactorMethod } from '@iveri/contracts/identity';
 import type { HttpService } from '@nestjs/axios';
 import type { AxiosRequestConfig } from 'axios';
 import { of } from 'rxjs';
@@ -119,7 +120,7 @@ describe('BffIdentityClient two-factor', () => {
 
     it('sends the second step with the challenge id and answers the session', async () => {
         const { http, calls } = identityAnswering(200, SESSION);
-        const body = { challengeId: 'ch-1', method: 'totp' as const, code: '123456' };
+        const body = { challengeId: 'ch-1', method: TwoFactorMethod.TOTP, code: '123456' };
 
         await expect(new BffIdentityClient(OPTIONS, http).completeTwoFactor(body, CLIENT)).resolves.toEqual(SESSION);
         expect(calls[0]).toMatchObject({
@@ -137,7 +138,7 @@ describe('BffIdentityClient two-factor', () => {
 
         await expect(
             new BffIdentityClient(OPTIONS, http).completeTwoFactor(
-                { challengeId: 'ch-1', method: 'totp', code: '000000' },
+                { challengeId: 'ch-1', method: TwoFactorMethod.TOTP, code: '000000' },
                 CLIENT,
             ),
         ).rejects.toMatchObject({ status: 401, details: { reason: 'two-factor-code-incorrect' } });
@@ -174,6 +175,32 @@ describe('BffIdentityClient two-factor', () => {
         await expect(
             new BffIdentityClient(OPTIONS, http).relayTwoFactor('DELETE', '/totp', 'access-1', CLIENT, {}),
         ).rejects.toMatchObject({ status: 401, details: { reason: 'two-factor-code-incorrect' } });
+    });
+
+    it('tells a refresh the workspace now requires two-factor from one that is simply refused', async () => {
+        const enrollment = identityAnswering(401, {
+            error: { code: 'UNAUTHENTICATED', message: 'x', details: { reason: 'two-factor-enrollment-required' } },
+        });
+        const plain = identityAnswering(401, { error: { code: 'UNAUTHENTICATED', message: 'x' } });
+
+        await expect(new BffIdentityClient(OPTIONS, enrollment.http).refresh('r', CLIENT)).resolves.toBe(
+            'enrollment-required',
+        );
+        await expect(new BffIdentityClient(OPTIONS, plain.http).refresh('r', CLIENT)).resolves.toBe('rejected');
+    });
+
+    it('asks for an emailed code with the challenge and the page’s language', async () => {
+        const { http, calls } = identityAnswering(204, '');
+
+        await new BffIdentityClient(OPTIONS, http).sendTwoFactorEmailCode(
+            { challengeId: 'ch-1', localeCode: 'ka' },
+            CLIENT,
+        );
+
+        expect(calls[0]).toMatchObject({
+            url: 'http://identity/api/v1/auth/login/two-factor/email-code',
+            data: { challengeId: 'ch-1', localeCode: 'ka' },
+        });
     });
 
     it('answers REJECTED for a 401 on a settings call, so the caller can refresh', async () => {

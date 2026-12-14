@@ -922,13 +922,14 @@ the second factor:
 
 A client tells them apart by the `twoFactor` and `twoFactorEnrollment` keys. The second step:
 
-| Route                                                      | Body                | Answer                                                      |
-| ---------------------------------------------------------- | ------------------- | ----------------------------------------------------------- |
-| `POST /session/sign-in/two-factor`                         | `{ method, code }`  | 200 principal, sets the session cookie                      |
-| `POST /session/sign-in/two-factor/email-code`              | none                | 204, identity emails a code                                 |
-| `GET /session/sign-in/two-factor-enrollment`               | none                | identity's two-factor status, under the enrollment token    |
-| `POST /session/sign-in/two-factor-enrollment/totp/setup`   | `{ password? }`     | `{ setupId, secret, otpauthUri, qrCodeSvg, expiresAt }`     |
-| `POST /session/sign-in/two-factor-enrollment/totp/confirm` | `{ setupId, code }` | 200 `{ recoveryCodes, principal }`, sets the session cookie |
+| Route                                                      | Body                | Answer                                                                                                   |
+| ---------------------------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------- |
+| `POST /session/sign-in/two-factor`                         | `{ method, code }`  | 200 principal, sets the session cookie                                                                   |
+| `POST /session/sign-in/two-factor/email-code`              | `{ localeCode? }`   | 204, identity emails a code                                                                              |
+| `GET /session/sign-in/two-factor-enrollment`               | none                | identity's two-factor status, under the enrollment token                                                 |
+| `POST /session/sign-in/two-factor-enrollment/totp/setup`   | `{ password? }`     | `{ setupId, secret, otpauthUri, qrCodeSvg, expiresAt }`                                                  |
+| `POST /session/sign-in/two-factor-enrollment/totp/confirm` | `{ setupId, code }` | 200 `{ recoveryCodes, principal }`, sets the session cookie                                              |
+| `POST /session/sign-in/two-factor-enrollment/email`        | `{ password? }`     | 200 `{ recoveryCodes }`; **no session**: the person signs in again and gets a challenge offering `email` |
 
 And the signed-in person's own settings, one to one with identity's `/auth/me/two-factor/*`, with the
 session's access token (refreshed once on a 401), answered with identity's status and body:
@@ -941,6 +942,7 @@ session's access token (refreshed once on a 401), answered with identity's statu
 | `DELETE /session/two-factor/totp`         | `{ password, code }` |
 | `POST /session/two-factor/email`          | `{ password }`       |
 | `DELETE /session/two-factor/email`        | `{ password, code }` |
+| `POST /session/two-factor/email-code`     | `{ localeCode? }`    |
 | `POST /session/two-factor/recovery-codes` | `{ password, code }` |
 
 Every unsafe one is CSRF-checked like sign-in. Every answer that can carry a secret, a QR code or
@@ -969,7 +971,19 @@ challenge be finished from another browser. Instead:
   forget it (and clear its cookie), so the next try starts from the password. With no pending
   sign-in at all the BFF answers 401 `two-factor-challenge-expired` itself, so a client words both
   the same way; a code sent while setup is required answers 401 `two-factor-enrollment-required`.
-  A wrong code is a **401 that is not the end of a session**: a client must not read it as signed out.
+  At the second step a wrong code is a **401 that is not the end of a session** (`details.attemptsLeft`
+  beside the reason): a client must not read it as signed out. In the settings a wrong code or password
+  is a 403, a wrong first authenticator code a 400, and asking for emails too fast a 409
+  `two-factor-email-code-cooldown` with `details.retryAfterSeconds`.
+- **A workspace that starts requiring two-factor ends password-only sessions.** Identity refuses their
+  refresh with 401 `two-factor-enrollment-required`; the BFF ends the session and answers 401 with that
+  reason, so a page says why rather than only showing the sign-in, and the next sign-in answers
+  `twoFactorEnrollment`.
+- **The shapes are identity's** (`LoginResult`, `TwoFactorMethod`, `TwoFactorMethodEnabled`,
+  `RequestTwoFactorEmailCodeBody` from `@iveri/contracts/identity` 0.196.0, types only). The method list
+  is kept as strings in `BFF_TWO_FACTOR_METHODS`, checked against the enum at build time, so a BFF on an
+  older contracts release still loads this entry point; it needs 0.196.0 to compile against these
+  types.
 - Sign-out forgets a pending sign-in too.
 
 The decisions:

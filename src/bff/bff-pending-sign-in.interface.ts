@@ -1,26 +1,4 @@
-import type { Principal } from '@iveri/contracts/identity';
-
-import type { BFF_TWO_FACTOR_METHODS } from './bff.constant.js';
-
-/** A second-step method: an authenticator code, an emailed code, or a recovery code. */
-export type BffTwoFactorMethod = (typeof BFF_TWO_FACTOR_METHODS)[number];
-
-/** Identity asked for a second step: the password was right, and a code must follow. */
-export interface BffIdentityTwoFactorChallenge {
-    twoFactor: {
-        challengeId: string;
-        methods: BffTwoFactorMethod[];
-        expiresAt: string;
-    };
-}
-
-/** Identity requires two-factor in this workspace and the person has none yet: set it up first. */
-export interface BffIdentityTwoFactorEnrollment {
-    twoFactorEnrollment: {
-        enrollmentToken: string;
-        expiresAt: string;
-    };
-}
+import type { Principal, TwoFactorMethod } from '@iveri/contracts/identity';
 
 /**
  * A sign-in waiting for its second step, **in Redis and nowhere else**: the challenge id or the
@@ -28,12 +6,12 @@ export interface BffIdentityTwoFactorEnrollment {
  * holds only an opaque id for it in an httpOnly cookie.
  */
 export type BffPendingSignInRecord =
-    | { kind: 'challenge'; challengeId: string; methods: BffTwoFactorMethod[]; expiresAt: string }
+    | { kind: 'challenge'; challengeId: string; methods: TwoFactorMethod[]; expiresAt: string }
     | { kind: 'enrollment'; enrollmentToken: string; expiresAt: string };
 
 /** What the browser hears when a sign-in needs a second step. No challenge id, no token. */
 export interface BffTwoFactorRequired {
-    twoFactor: { methods: BffTwoFactorMethod[]; expiresAt: string };
+    twoFactor: { methods: TwoFactorMethod[]; expiresAt: string };
 }
 
 /** What the browser hears when the person must set up two-factor before signing in. */
@@ -48,10 +26,19 @@ export interface BffTwoFactorEnrollmentRequired {
  */
 export type BffSignInAnswer = Principal | BffTwoFactorRequired | BffTwoFactorEnrollmentRequired;
 
-/** Confirming an authenticator during enrollment: the codes to keep, and who is now signed in. */
+/**
+ * Turning a method on while signing in: the recovery codes to show once, and who is now signed in.
+ * An authenticator confirmed under an enrollment token signs the person in; email codes turned on
+ * that way do not (`principal` null), and the next sign-in asks for an emailed code.
+ */
 export interface BffTwoFactorEnrollmentConfirmed {
     recoveryCodes: string[];
     principal: Principal;
+}
+
+/** Email codes turned on while signing in: the recovery codes, and a fresh sign-in to follow. */
+export interface BffTwoFactorEnrollmentEmailEnabled {
+    recoveryCodes: string[];
 }
 
 /** An identity answer relayed as it came: its 2xx status and its body. */

@@ -1,3 +1,5 @@
+import type { TwoFactorMethod } from '@iveri/contracts/identity';
+
 /** Injection token for the resolved {@link BffSessionModuleOptions}. */
 export const BFF_SESSION_MODULE_OPTIONS = Symbol('BFF_SESSION_MODULE_OPTIONS');
 
@@ -59,8 +61,16 @@ export const BFF_PENDING_SIGN_IN_COOKIE_SUFFIX = '_2fa';
 export const BFF_PENDING_SIGN_IN_MIN_SECONDS = 30;
 export const BFF_PENDING_SIGN_IN_MAX_SECONDS = 1_800;
 
-/** The second-step methods identity offers. */
-export const BFF_TWO_FACTOR_METHODS = ['totp', 'email', 'recovery-code'] as const;
+/**
+ * The second-step methods identity offers, as plain strings for validation. Kept beside the
+ * contracts' `TwoFactorMethod` rather than read from it at runtime, so a BFF on an older
+ * `@iveri/contracts` still loads this entry point; `satisfies` fails the build if they disagree.
+ */
+export const BFF_TWO_FACTOR_METHODS = [
+    'totp',
+    'email',
+    'recovery-code',
+] as const satisfies readonly `${TwoFactorMethod}`[];
 
 /**
  * Identity's refusal for a sign-in whose second step can no longer be completed, which the BFF

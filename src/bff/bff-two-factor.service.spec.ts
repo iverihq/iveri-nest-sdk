@@ -1,5 +1,6 @@
 import { ErrorCode } from '@iveri/contracts';
-import type { AuthSession, AuthTokens, Principal } from '@iveri/contracts/identity';
+import type { AuthSession, AuthTokens, LoginResult, Principal } from '@iveri/contracts/identity';
+import { TwoFactorMethod } from '@iveri/contracts/identity';
 import type { Method } from 'axios';
 import type { Request, Response } from 'express';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -7,8 +8,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { CorrelationIdService } from '../context/correlation-id.service.js';
 import { UnauthenticatedException } from '../exception/unauthenticated.exception.js';
 
-import type { BffIdentityClient, BffIdentitySignIn } from './bff-identity.client.js';
-import { REJECTED } from './bff-identity.client.js';
+import type { BffIdentityClient } from './bff-identity.client.js';
+import { ENROLLMENT_REQUIRED, REJECTED } from './bff-identity.client.js';
 import type { BffPendingSignInRecord, BffRelayedAnswer } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import type { BffSessionRecord } from './bff-session-record.interface.js';
@@ -113,11 +114,17 @@ class FakeIdentity {
         };
     }
 
-    private answer(): BffIdentitySignIn {
+    private answer(): LoginResult {
         const expiresAt = new Date(Date.now() + 300_000).toISOString();
 
         if (this.signInAnswer === 'challenge') {
-            return { twoFactor: { challengeId: 'challenge-secret', methods: ['totp', 'email'], expiresAt } };
+            return {
+                twoFactor: {
+                    challengeId: 'challenge-secret',
+                    methods: [TwoFactorMethod.TOTP, TwoFactorMethod.EMAIL],
+                    expiresAt,
+                },
+            };
         }
 
         if (this.signInAnswer === 'enrollment') {
@@ -127,13 +134,13 @@ class FakeIdentity {
         return { principal: PRINCIPAL, tokens: this.issue() };
     }
 
-    async login(): Promise<BffIdentitySignIn> {
+    async login(): Promise<LoginResult> {
         await Promise.resolve();
 
         return this.answer();
     }
 
-    async acceptInvitation(): Promise<BffIdentitySignIn> {
+    async acceptInvitation(): Promise<LoginResult> {
         return this.login();
     }
 
@@ -162,6 +169,9 @@ class FakeIdentity {
         await Promise.resolve();
         this.relays.push({ method, subPath, bearer, body });
         if (this.rejectedBearers.has(bearer)) return REJECTED;
+        if (subPath === '/email' && bearer === 'enrolment-secret') {
+            return { status: 200, body: { recoveryCodes: ['cccc-dddd'], session: null } };
+        }
         if (subPath === '/totp/confirm' && bearer === 'enrolment-secret') {
             return {
                 status: 200,
@@ -172,8 +182,12 @@ class FakeIdentity {
         return { status: 200, body: { totp: false, email: false } };
     }
 
-    async refresh(): Promise<AuthTokens> {
+    /** The workspace now requires two-factor of a session begun with a password alone. */
+    refreshNeedsEnrollment = false;
+
+    async refresh(): Promise<AuthTokens | typeof ENROLLMENT_REQUIRED> {
         await Promise.resolve();
+        if (this.refreshNeedsEnrollment) return ENROLLMENT_REQUIRED;
 
         return this.issue();
     }
@@ -231,7 +245,9 @@ describe('BffTwoFactorService', () => {
         it('creates no session and keeps the challenge id off the page', async () => {
             const { answer, pending, response } = await firstStep();
 
-            expect(answer).toEqual({ twoFactor: { methods: ['totp', 'email'], expiresAt: expect.any(String) } });
+            expect(answer).toEqual({
+                twoFactor: { methods: [TwoFactorMethod.TOTP, TwoFactorMethod.EMAIL], expiresAt: expect.any(String) },
+            });
             expect(JSON.stringify(answer)).not.toContain('challenge-secret');
             expect(store.records.size).toBe(0);
             expect(cookieNamed(response, 'hr_web')).toBe('');
@@ -260,7 +276,7 @@ describe('BffTwoFactorService', () => {
             const response = fakeResponse();
 
             const principal = await twoFactor.completeSignIn(requestWith(pending), response, {
-                method: 'totp',
+                method: TwoFactorMethod.TOTP,
                 code: '123456',
             });
 
@@ -276,13 +292,19 @@ describe('BffTwoFactorService', () => {
             const { pending } = await firstStep();
 
             await expect(
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '000000' }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '000000',
+                }),
             ).rejects.toMatchObject({ details: { reason: 'two-factor-code-incorrect' } });
             expect(store.records.size).toBe(0);
             expect(store.pending.size).toBe(1);
 
             await expect(
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '123456',
+                }),
             ).resolves.toEqual(PRINCIPAL);
         });
 
@@ -291,17 +313,26 @@ describe('BffTwoFactorService', () => {
             identity.nextRefusal = refusal(429, 'two-factor-attempts-exhausted');
 
             await expect(
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '123456',
+                }),
             ).rejects.toMatchObject({ details: { reason: 'two-factor-attempts-exhausted' } });
             expect(store.pending.size).toBe(0);
         });
 
         it('is single use: the same pre-session cookie cannot complete twice', async () => {
             const { pending } = await firstStep();
-            await twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' });
+            await twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                method: TwoFactorMethod.TOTP,
+                code: '123456',
+            });
 
             await expect(
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '123456',
+                }),
             ).rejects.toMatchObject({ details: { reason: 'two-factor-challenge-expired' } });
             expect(store.records.size).toBe(1);
         });
@@ -310,8 +341,14 @@ describe('BffTwoFactorService', () => {
             const { pending } = await firstStep();
 
             const results = await Promise.allSettled([
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' }),
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '123456',
+                }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '123456',
+                }),
             ]);
 
             expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
@@ -320,7 +357,10 @@ describe('BffTwoFactorService', () => {
         });
 
         it('answers 401 with the expired reason when no challenge is held', async () => {
-            const attempt = twoFactor.completeSignIn(requestWith(), fakeResponse(), { method: 'totp', code: '1' });
+            const attempt = twoFactor.completeSignIn(requestWith(), fakeResponse(), {
+                method: TwoFactorMethod.TOTP,
+                code: '1',
+            });
 
             await expect(attempt).rejects.toBeInstanceOf(UnauthenticatedException);
             await expect(attempt).rejects.toMatchObject({ details: { reason: 'two-factor-challenge-expired' } });
@@ -337,7 +377,9 @@ describe('BffTwoFactorService', () => {
         it('asks identity to email a code for the held challenge', async () => {
             const { pending } = await firstStep();
 
-            await expect(twoFactor.sendEmailCode(requestWith(pending), fakeResponse())).resolves.toBeUndefined();
+            await expect(
+                twoFactor.sendEmailCode(requestWith(pending), fakeResponse(), { localeCode: 'ka' }),
+            ).resolves.toBeUndefined();
         });
 
         it('forgets everything on sign-out, the pending sign-in included', async () => {
@@ -384,11 +426,27 @@ describe('BffTwoFactorService', () => {
             expect(cookieNamed(response, 'hr_web')).toMatch(/^hr_web=/);
         });
 
+        it('turns email codes on, forgets the enrollment, and signs nobody in', async () => {
+            const { pending } = await firstStep();
+            const response = fakeResponse();
+
+            await expect(twoFactor.enrollmentEnableEmail(requestWith(pending), response, {})).resolves.toEqual({
+                recoveryCodes: ['cccc-dddd'],
+            });
+            expect(identity.relays[0]).toMatchObject({ subPath: '/email', bearer: 'enrolment-secret' });
+            expect(store.records.size).toBe(0);
+            expect(store.pending.size).toBe(0);
+            expect(cookieNamed(response, 'hr_web')).toBe('');
+        });
+
         it('does not take a code at the challenge step, saying setup is required', async () => {
             const { pending } = await firstStep();
 
             await expect(
-                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), { method: 'totp', code: '123456' }),
+                twoFactor.completeSignIn(requestWith(pending), fakeResponse(), {
+                    method: TwoFactorMethod.TOTP,
+                    code: '123456',
+                }),
             ).rejects.toMatchObject({ details: { reason: 'two-factor-enrollment-required' } });
         });
 
@@ -440,6 +498,20 @@ describe('BffTwoFactorService', () => {
             await twoFactor.relaySettings(requestWith(cookie), 'GET', '');
 
             expect(identity.relays.map((relay) => relay.bearer)).toEqual(['access-1', 'access-2']);
+        });
+
+        it('ends a session the workspace now requires two-factor for, saying so', async () => {
+            const cookie = await signedIn();
+            for (const [id, raw] of store.records) {
+                store.records.set(id, JSON.stringify({ ...(JSON.parse(raw) as object), accessTokenExpiresAt: 0 }));
+            }
+            identity.refreshNeedsEnrollment = true;
+
+            await expect(twoFactor.relaySettings(requestWith(cookie), 'GET', '')).rejects.toMatchObject({
+                status: 401,
+                details: { reason: 'two-factor-enrollment-required' },
+            });
+            expect(store.records.size).toBe(0);
         });
 
         it('needs a session', async () => {

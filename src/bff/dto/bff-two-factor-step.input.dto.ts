@@ -1,7 +1,7 @@
+import type { TwoFactorMethod } from '@iveri/contracts/identity';
 import { ApiProperty } from '@nestjs/swagger';
 import { IsIn, IsNotEmpty, IsString, MaxLength } from 'class-validator';
 
-import type { BffTwoFactorMethod } from '../bff-pending-sign-in.interface.js';
 import { BFF_TWO_FACTOR_METHODS } from '../bff.constant.js';
 
 /**
@@ -11,7 +11,7 @@ import { BFF_TWO_FACTOR_METHODS } from '../bff.constant.js';
 export class BffTwoFactorStepInputDto {
     @ApiProperty({ enum: BFF_TWO_FACTOR_METHODS, example: 'totp' })
     @IsIn(BFF_TWO_FACTOR_METHODS)
-    method: BffTwoFactorMethod;
+    method: TwoFactorMethod;
 
     @ApiProperty({ description: 'The code from the authenticator, the email, or a recovery code', example: '123456' })
     @IsString()

@@ -170,8 +170,8 @@ importers:
         specifier: ^3.1163.0
         version: 3.1163.0
       '@iveri/contracts':
-        specifier: ^0.169.0
-        version: 0.169.0
+        specifier: ^0.196.0
+        version: 0.196.0
       '@iveri/eslint-config':
         specifier: ^0.2.3
         version: 0.2.3(@typescript-eslint/utils@8.72.1(eslint@10.14.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@6.0.3))(eslint@10.14.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@6.0.3)
@@ -499,8 +499,8 @@ packages:
   '@isaacs/nonrecursive-glob-match@1.0.3':
     resolution: {integrity: sha512-SI7kyKHq4XXDRozw+r9GlRZkia1ZkFrpLW98r2IC2Bpr8YkFGE3fvjzmxCG0x78A++69HmDNrDvSMYBZmHGpKA==}
 
-  '@iveri/contracts@0.169.0':
-    resolution: {integrity: sha512-11X1nWO1XkpwFltn17G60tu2isczWb5IY/kthRSpJ6Bs9qpsOHHPQRDpOZ3yTEcOtywKvLSWUPejaMUqH+bBSA==}
+  '@iveri/contracts@0.196.0':
+    resolution: {integrity: sha512-bO60ZKclW1e9ODV7/DHHAngpuI5PiPMD9LOO+nqfvFyCE+eo/+X8Wafs+w3O2U5MTT5HPGuKN7qXjfyRiBMlJg==}
     engines: {node: '>=26'}
 
   '@iveri/eslint-config@0.2.3':
@@ -3352,7 +3352,7 @@ snapshots:
 
   '@isaacs/nonrecursive-glob-match@1.0.3': {}
 
-  '@iveri/contracts@0.169.0': {}
+  '@iveri/contracts@0.196.0': {}
 
   '@iveri/eslint-config@0.2.3(@typescript-eslint/utils@8.72.1(eslint@10.14.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@6.0.3))(eslint@10.14.0(supports-color@8.1.1))(supports-color@8.1.1)(typescript@6.0.3)':
     dependencies:

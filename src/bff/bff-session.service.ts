@@ -6,6 +6,7 @@ import type {
     AcceptInvitationBody,
     AuthSession,
     LoginBody,
+    LoginResult,
     Principal,
     RegisterShopperBody,
 } from '@iveri/contracts/identity';
@@ -29,10 +30,11 @@ import {
 import type { BffForwardedClient } from './bff-forwarded-client.interface.js';
 import {
     BffIdentityClient,
-    type BffIdentitySignIn,
     buildForwardingHeaders,
+    ENROLLMENT_REQUIRED,
     narrowIdentitySession,
     REJECTED,
+    TWO_FACTOR_ENROLLMENT_REQUIRED_REASON,
 } from './bff-identity.client.js';
 import type { BffPendingSignInRecord, BffSignInAnswer } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
@@ -411,11 +413,7 @@ export class BffSessionService {
      * would: the person at the keyboard has said they are somebody else, and leaving the previous
      * person signed in while the second step waits would hand that session to whoever is there.
      */
-    private async startSignIn(
-        request: Request,
-        response: Response,
-        answer: BffIdentitySignIn,
-    ): Promise<BffSignInAnswer> {
+    private async startSignIn(request: Request, response: Response, answer: LoginResult): Promise<BffSignInAnswer> {
         await this.dropPendingSignIn(request, response);
 
         if ('principal' in answer) {
@@ -581,6 +579,18 @@ export class BffSessionService {
         }
 
         const tokens = await this.identity.refresh(current.refreshToken, this.forwardedClient(request));
+
+        if (tokens === ENROLLMENT_REQUIRED) {
+            // The workspace has required two-factor since this person signed in with a password
+            // alone. Their session is over; the reason tells the page to say why, and the next
+            // sign-in answers the enrollment.
+            await this.store.remove(sessionId);
+            delete (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY];
+
+            throw new UnauthenticatedException('This workspace now requires two-factor; sign in to set it up', {
+                reason: TWO_FACTOR_ENROLLMENT_REQUIRED_REASON,
+            });
+        }
 
         if (tokens === REJECTED) {
             // Spent, revoked or expired: nothing can save this session. If identity saw a replay

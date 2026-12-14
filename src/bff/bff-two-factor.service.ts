@@ -1,4 +1,5 @@
-import type { Principal } from '@iveri/contracts/identity';
+import type { Maybe, Nullable } from '@iveri/contracts';
+import type { AuthSession, Principal, TwoFactorMethod, TwoFactorMethodEnabled } from '@iveri/contracts/identity';
 import { Injectable } from '@nestjs/common';
 import type { Method } from 'axios';
 import type { Request, Response } from 'express';
@@ -10,7 +11,7 @@ import { BffIdentityClient, narrowIdentitySession, REJECTED } from './bff-identi
 import type {
     BffRelayedAnswer,
     BffTwoFactorEnrollmentConfirmed,
-    BffTwoFactorMethod,
+    BffTwoFactorEnrollmentEmailEnabled,
 } from './bff-pending-sign-in.interface.js';
 import { type BffLoadedPendingSignIn, BffSessionService } from './bff-session.service.js';
 import { BFF_TWO_FACTOR_CHALLENGE_EXPIRED, BFF_TWO_FACTOR_TERMINAL_REFUSALS } from './bff.constant.js';
@@ -41,7 +42,7 @@ export class BffTwoFactorService {
     async completeSignIn(
         request: Request,
         response: Response,
-        body: { method: BffTwoFactorMethod; code: string },
+        body: { method: TwoFactorMethod; code: string },
     ): Promise<Principal> {
         const pending = await this.requireChallenge(request);
         const session = await this.forgettingDeadChallenge(request, response, () =>
@@ -54,12 +55,15 @@ export class BffTwoFactorService {
         return this.sessionService.completePendingSignIn(request, response, pending.loaded, session);
     }
 
-    /** Asks identity to email a code for the challenge this browser holds. */
-    async sendEmailCode(request: Request, response: Response): Promise<void> {
+    /** Asks identity to email a code for the challenge this browser holds, in the page's language. */
+    async sendEmailCode(request: Request, response: Response, body: { localeCode?: Nullable<string> }): Promise<void> {
         const pending = await this.requireChallenge(request);
 
         await this.forgettingDeadChallenge(request, response, () =>
-            this.identity.sendTwoFactorEmailCode(pending.challengeId, this.sessionService.forwardedClient(request)),
+            this.identity.sendTwoFactorEmailCode(
+                { challengeId: pending.challengeId, localeCode: body.localeCode ?? null },
+                this.sessionService.forwardedClient(request),
+            ),
         );
     }
 
@@ -85,7 +89,12 @@ export class BffTwoFactorService {
     ): Promise<BffTwoFactorEnrollmentConfirmed> {
         const enrollment = await this.requireEnrollment(request);
         const answer = await this.relayEnrollmentWith(request, response, enrollment, 'POST', '/totp/confirm', body);
-        const { recoveryCodes, session } = narrowEnrollmentConfirmation(answer.body);
+        const { recoveryCodes, session } = narrowMethodEnabled(answer.body);
+
+        if (!session) {
+            throw new ExternalServiceException('iveri-identity-api confirmed two-factor without a session');
+        }
+
         const principal = await this.sessionService.completePendingSignIn(
             request,
             response,
@@ -94,6 +103,24 @@ export class BffTwoFactorService {
         );
 
         return { recoveryCodes, principal };
+    }
+
+    /**
+     * Turns email codes on under the enrollment token. Identity answers the recovery codes and
+     * **no session**: the enrollment is over, its pre-session is forgotten, and the person signs
+     * in again, which now asks for an emailed code.
+     */
+    async enrollmentEnableEmail(
+        request: Request,
+        response: Response,
+        body: object,
+    ): Promise<BffTwoFactorEnrollmentEmailEnabled> {
+        const answer = await this.relayEnrollment(request, response, 'POST', '/email', body);
+        const { recoveryCodes } = narrowMethodEnabled(answer.body);
+
+        await this.sessionService.dropPendingSignIn(request, response);
+
+        return { recoveryCodes };
     }
 
     /**
@@ -217,23 +244,22 @@ export class BffTwoFactorService {
 }
 
 /**
- * Identity's answer to confirming an authenticator under an enrollment token: the recovery codes
- * and a session, either beside them (`session`) or spread into the same object.
+ * Identity's `TwoFactorMethodEnabled`, narrowed: the recovery codes, and the session it answers
+ * only when an authenticator was confirmed under an enrollment token.
  */
-const narrowEnrollmentConfirmation = (
-    body: unknown,
-): Pick<BffTwoFactorEnrollmentConfirmed, 'recoveryCodes'> & {
-    session: ReturnType<typeof narrowIdentitySession>;
-} => {
+const narrowMethodEnabled = (body: unknown): { recoveryCodes: string[]; session: Maybe<AuthSession> } => {
     if (typeof body !== 'object' || body === null) {
-        throw new ExternalServiceException('iveri-identity-api confirmed two-factor without an answer');
+        throw new ExternalServiceException('iveri-identity-api turned two-factor on without an answer');
     }
 
-    const { recoveryCodes, session } = body as { recoveryCodes?: unknown; session?: unknown };
+    const { recoveryCodes, session } = body as Partial<Record<keyof TwoFactorMethodEnabled, unknown>>;
 
     if (!Array.isArray(recoveryCodes) || !recoveryCodes.every((code) => typeof code === 'string')) {
-        throw new ExternalServiceException('iveri-identity-api confirmed two-factor without recovery codes');
+        throw new ExternalServiceException('iveri-identity-api turned two-factor on without recovery codes');
     }
 
-    return { recoveryCodes: recoveryCodes, session: narrowIdentitySession(session ?? body) };
+    return {
+        recoveryCodes: recoveryCodes,
+        session: session === null || session === undefined ? null : narrowIdentitySession(session),
+    };
 };
