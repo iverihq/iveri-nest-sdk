@@ -147,7 +147,7 @@ export class BffIdentityClient {
 
         this.logger.error({ message: 'iveri-identity-api failed', status: response.status });
 
-        throw new ExternalServiceException('Sign-in failed upstream', { status: response.status });
+        throw new ExternalServiceException('Sign-in failed upstream', { reason: 'identity', status: response.status });
     }
 }
 

@@ -14,6 +14,7 @@ import type { Request, Response } from 'express';
 
 import { HeaderKey } from '../constant/header-key.constant.js';
 import { CorrelationIdService } from '../context/correlation-id.service.js';
+import { ExternalServiceException } from '../exception/external-service.exception.js';
 import { ServiceUnavailableException } from '../exception/service-unavailable.exception.js';
 import { UnauthenticatedException } from '../exception/unauthenticated.exception.js';
 
@@ -157,11 +158,34 @@ export class BffSessionService {
     /**
      * Who the session is, read live from identity and kept, so a renamed person or a confirmed
      * address shows without signing in again. A 401 ends the session and clears the cookie.
+     *
+     * **Identity being slow or down is not the person being signed out.** With an access token
+     * still fresh, the principal the session kept is answered instead: the product APIs verify
+     * that token without identity, so the page works, and the principal is as current as the
+     * token's own claims. Only when the token needs a refresh, which identity alone can give, is
+     * an outage a 503 (`details.reason` `identity`), which a client says as "sign-in cannot be
+     * reached", never as the sign-in page.
      */
     async me(request: Request, response: Response): Promise<Principal> {
         const session = await this.requireSessionClearingCookie(request, response);
-        const accessToken = (await this.freshRecord(request, session)).accessToken;
-        let principal = await this.identity.me(accessToken, this.forwardedClient(request));
+        const fresh = await this.freshRecord(request, session);
+        const accessToken = fresh.accessToken;
+        let principal: Principal | typeof REJECTED;
+
+        try {
+            principal = await this.identity.me(accessToken, this.forwardedClient(request));
+        } catch (error: unknown) {
+            if (!isIdentityOutage(error)) {
+                throw error;
+            }
+
+            this.logger.warn({
+                message: 'iveri-identity-api could not say who the session is; answering the principal it kept',
+                status: error.status,
+            });
+
+            return fresh.principal;
+        }
 
         if (principal === REJECTED) {
             // A token identity no longer accepts before its expiry: minted before a signing key
@@ -456,3 +480,7 @@ export class BffSessionService {
         return session;
     }
 }
+
+/** Identity unreachable (503) or failing (502), as opposed to answering: a refusal is never an outage. */
+const isIdentityOutage = (error: unknown): error is ServiceUnavailableException | ExternalServiceException =>
+    error instanceof ServiceUnavailableException || error instanceof ExternalServiceException;
