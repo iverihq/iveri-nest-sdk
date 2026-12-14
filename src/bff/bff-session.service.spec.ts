@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import { CorrelationIdService } from '../context/correlation-id.service.js';
 import { ExternalServiceException } from '../exception/external-service.exception.js';
+import { ServiceUnavailableException } from '../exception/service-unavailable.exception.js';
 import { UnauthenticatedException } from '../exception/unauthenticated.exception.js';
 
 import type { BffIdentityClient } from './bff-identity.client.js';
@@ -124,8 +125,12 @@ class FakeIdentity {
         this.live.delete(refreshToken);
     }
 
+    /** What `me` does next: answer, or fail as an identity that cannot be reached does. */
+    meFails: Error | null = null;
+
     async me(): Promise<Principal> {
         await Promise.resolve();
+        if (this.meFails) throw this.meFails;
 
         return { ...PRINCIPAL, firstName: 'Nino' };
     }
@@ -305,6 +310,50 @@ describe('BffSessionService', () => {
 
         expect(principal).toMatchObject({ firstName: 'Nino' });
         expect(JSON.stringify(principal)).not.toMatch(/access-|refresh-/);
+    });
+
+    it('answers the kept principal when identity cannot be reached and the token is fresh', async () => {
+        const cookie = await signIn();
+        identity.meFails = new ServiceUnavailableException('Sign-in is unavailable right now', { reason: 'identity' });
+        const response = fakeResponse();
+
+        const principal = await replica(store, identity).me(requestWith(cookie), response);
+
+        expect(principal).toEqual(PRINCIPAL);
+        expect(response.cookies).toEqual([]);
+        expect(store.records.size).toBe(1);
+    });
+
+    it('answers the kept principal when identity fails with a 5xx', async () => {
+        const cookie = await signIn();
+        identity.meFails = new ExternalServiceException('Sign-in failed upstream', { reason: 'identity' });
+
+        await expect(replica(store, identity).me(requestWith(cookie), fakeResponse())).resolves.toEqual(PRINCIPAL);
+    });
+
+    it('is a 503, never a 401, when the token needs a refresh identity cannot give', async () => {
+        const cookie = await signIn();
+        expireAccessToken();
+        identity.refresh = async (): Promise<AuthTokens | typeof REJECTED> => {
+            await Promise.resolve();
+            throw new ServiceUnavailableException('Sign-in is unavailable right now', { reason: 'identity' });
+        };
+        const response = fakeResponse();
+
+        await expect(replica(store, identity).me(requestWith(cookie), response)).rejects.toBeInstanceOf(
+            ServiceUnavailableException,
+        );
+        expect(response.cookies).toEqual([]);
+        expect(store.records.size).toBe(1);
+    });
+
+    it('lets a refusal from identity through rather than reading it as an outage', async () => {
+        const cookie = await signIn();
+        identity.meFails = new UnauthenticatedException('nope');
+
+        await expect(replica(store, identity).me(requestWith(cookie), fakeResponse())).rejects.toBeInstanceOf(
+            UnauthenticatedException,
+        );
     });
 
     it('signs out: revokes at identity, deletes the record, clears the cookie', async () => {

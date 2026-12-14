@@ -841,6 +841,24 @@ never a token):
 Identity's 4xx pass through as `UpstreamRefusalException` with identity's code, message and
 `details` (`details.reason` included); 5xx and timeouts are the BFF's 502 and 503.
 
+**A client reads the reason, never the message** (2026-12-14). Identity's sentence is English, so a
+sign-in form maps `details.reason` (`IdentityRefusal`: `credentials-incorrect`, `workspace-inactive`,
+`account-inactive`) and the status (429 is too many attempts) to its own words; `@iveri/react-kit`'s
+`signInRefusalOf` does it for every web client. The BFF's own refusals carry a reason too:
+
+| Status | `details.reason`  | When                                                              |
+| ------ | ----------------- | ----------------------------------------------------------------- |
+| 503    | `identity`        | identity did not answer within `identityTimeoutMs`, or not at all |
+| 502    | `identity`        | identity answered a 5xx, or a body that is not a session          |
+| 503    | `session-store`   | Redis cannot say whether the session exists                       |
+| 503    | `session-refresh` | another request's refresh of this session did not finish in time  |
+
+**`GET /session/me` survives identity being down while the access token is fresh**: it answers the
+principal the session kept (the product APIs verify the token without identity, so the page works),
+and logs a warning. Only a token that needs a refresh, which identity alone can give, makes `me` a
+503, and a client must read that as "sign-in cannot be reached", **never as signed out**: a 503 is
+not a 401, and the cookie and the record are kept.
+
 **Calling a service** from a BFF handler:
 
 ```ts
