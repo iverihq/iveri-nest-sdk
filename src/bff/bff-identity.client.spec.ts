@@ -166,6 +166,16 @@ describe('BffIdentityClient two-factor', () => {
         });
     });
 
+    it('relays a 401 that names a reason as a refusal, not as a token to refresh', async () => {
+        const { http } = identityAnswering(401, {
+            error: { code: 'UNAUTHENTICATED', message: 'Wrong code', details: { reason: 'two-factor-code-incorrect' } },
+        });
+
+        await expect(
+            new BffIdentityClient(OPTIONS, http).relayTwoFactor('DELETE', '/totp', 'access-1', CLIENT, {}),
+        ).rejects.toMatchObject({ status: 401, details: { reason: 'two-factor-code-incorrect' } });
+    });
+
     it('answers REJECTED for a 401 on a settings call, so the caller can refresh', async () => {
         const { http } = identityAnswering(401, { error: { code: 'UNAUTHENTICATED', message: 'x' } });
 

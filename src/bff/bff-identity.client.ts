@@ -106,7 +106,8 @@ export class BffIdentityClient {
      * One of identity's two-factor settings routes, under `/auth/me/two-factor`, with a bearer:
      * the session's access token, or the enrollment token of a sign-in that must set two-factor
      * up first. Answers identity's 2xx status and body as they came, since the BFF reshapes
-     * nothing here; a 401 is {@link REJECTED}, so the caller can refresh once.
+     * nothing here; a 401 with no `details.reason` is {@link REJECTED}, so the caller can refresh
+     * once, and any other 4xx (a 401 naming a reason included) is relayed as a refusal.
      *
      * The body can hold a password, a code, a TOTP secret and recovery codes; none of it is
      * logged, here or in {@link send}.
@@ -123,7 +124,9 @@ export class BffIdentityClient {
             data: body,
         });
 
-        if (response.status === 401) {
+        // A 401 naming a reason is identity refusing what the person typed (a wrong code, say) and
+        // reaches the browser as such; a bare 401 is the bearer no longer accepted, refreshed once.
+        if (response.status === 401 && !hasRefusalReason(response.data)) {
             return REJECTED;
         }
 
@@ -261,6 +264,12 @@ export const narrowIdentitySession = (body: unknown): AuthSession => {
 
     return { principal: narrowPrincipal(session?.principal), tokens: narrowTokens(session?.tokens) };
 };
+
+const hasRefusalReason = (body: unknown): boolean =>
+    isObject(body) &&
+    isObject(body.error) &&
+    isObject(body.error.details) &&
+    typeof body.error.details.reason === 'string';
 
 const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
 
