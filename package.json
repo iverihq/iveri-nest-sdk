@@ -106,7 +106,7 @@
   },
   "devDependencies": {
     "@aws-sdk/client-s3": "^3.1163.0",
-    "@iveri/contracts": "^0.169.0",
+    "@iveri/contracts": "^0.196.0",
     "@iveri/eslint-config": "^0.2.3",
     "@iveri/prettier-config": "^0.1.0",
     "@iveri/tsconfig": "^0.2.1",

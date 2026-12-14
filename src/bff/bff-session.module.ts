@@ -10,6 +10,7 @@ import { assertBffSessionOptions } from './bff-session-options.util.js';
 import { BffSessionStore } from './bff-session-store.service.js';
 import { BffSessionGuard } from './bff-session.guard.js';
 import { BffSessionService } from './bff-session.service.js';
+import { BffTwoFactorService } from './bff-two-factor.service.js';
 import { BFF_SESSION_MODULE_OPTIONS } from './bff.constant.js';
 
 /** How {@link BffSessionModule.forRootAsync} resolves its options. */
@@ -50,10 +51,18 @@ export class BffSessionModule {
                 BffSessionStore,
                 BffIdentityClient,
                 BffSessionService,
+                BffTwoFactorService,
                 BffSessionGuard,
                 BffCsrfGuard,
             ],
-            exports: [BFF_SESSION_MODULE_OPTIONS, BffSessionService, BffSessionStore, BffSessionGuard, BffCsrfGuard],
+            exports: [
+                BFF_SESSION_MODULE_OPTIONS,
+                BffSessionService,
+                BffTwoFactorService,
+                BffSessionStore,
+                BffSessionGuard,
+                BffCsrfGuard,
+            ],
         };
     }
 }

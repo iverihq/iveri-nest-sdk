@@ -1,6 +1,7 @@
 import type { Maybe } from '@iveri/contracts';
 
 import type { BffSessionCookieOptions } from './bff-session-module-options.interface.js';
+import { BFF_PENDING_SIGN_IN_COOKIE_SUFFIX } from './bff.constant.js';
 
 /** A session id is base64url of 32 random bytes: 43 characters from this alphabet. */
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -34,6 +35,36 @@ export const serializeSessionCookie = (
         'SameSite=Lax',
         ...(options.secure ? ['Secure'] : []),
     ].join('; ');
+
+/** The name of the pre-session cookie, from the session cookie's: `gym_web` → `gym_web_2fa`. */
+export const pendingSignInCookieName = (options: BffSessionCookieOptions): string =>
+    `${options.name}${BFF_PENDING_SIGN_IN_COOKIE_SUFFIX}`;
+
+/**
+ * The `Set-Cookie` value for a sign-in waiting for its second step: the session cookie's flags,
+ * but **`SameSite=Strict`** and only as long as identity's challenge lasts.
+ *
+ * Strict costs nothing here: the second step is always a request from this BFF's own page, never
+ * a link someone follows, so no legitimate request is cross-site. It names a pending sign-in, not
+ * a session, and is useless once the second step completes or the challenge ends.
+ */
+export const serializePendingSignInCookie = (
+    options: BffSessionCookieOptions,
+    pendingId: string,
+    maxAgeSeconds: number,
+): string =>
+    [
+        `${pendingSignInCookieName(options)}=${pendingId}`,
+        'Path=/',
+        `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+        'HttpOnly',
+        'SameSite=Strict',
+        ...(options.secure ? ['Secure'] : []),
+    ].join('; ');
+
+/** The `Set-Cookie` value that makes the browser forget a pending sign-in. */
+export const serializeClearedPendingSignInCookie = (options: BffSessionCookieOptions): string =>
+    serializePendingSignInCookie(options, '', 0);
 
 /** The `Set-Cookie` value that makes the browser forget its session id. */
 export const serializeClearedSessionCookie = (options: BffSessionCookieOptions): string =>

@@ -1,3 +1,4 @@
+import { TwoFactorMethod } from '@iveri/contracts/identity';
 import type { HttpService } from '@nestjs/axios';
 import type { AxiosRequestConfig } from 'axios';
 import { of } from 'rxjs';
@@ -76,6 +77,137 @@ describe('narrowIdentitySession', () => {
     it('refuses a principal without a tenant', () => {
         expect(() => narrowIdentitySession({ ...SESSION, principal: { permissions: [] } })).toThrow(
             ExternalServiceException,
+        );
+    });
+});
+
+describe('BffIdentityClient two-factor', () => {
+    const LOGIN = { tenantSlug: 'iveri-demo', email: 'member@iveri.local', password: 'x' };
+    const CHALLENGE = {
+        twoFactor: { challengeId: 'ch-1', methods: ['totp', 'recovery-code'], expiresAt: '2026-12-14T12:05:00.000Z' },
+    };
+
+    it('answers a challenge from sign-in rather than reading it as a broken session', async () => {
+        const { http } = identityAnswering(200, CHALLENGE);
+
+        await expect(new BffIdentityClient(OPTIONS, http).login(LOGIN, CLIENT)).resolves.toEqual(CHALLENGE);
+    });
+
+    it('answers an enrollment from sign-in, an invitation and a registration alike', async () => {
+        const enrollment = { twoFactorEnrollment: { enrollmentToken: 'enrol-1', expiresAt: '2026-12-14T12:30:00Z' } };
+        const { http } = identityAnswering(200, enrollment);
+        const client = new BffIdentityClient(OPTIONS, http);
+
+        await expect(client.login(LOGIN, CLIENT)).resolves.toEqual(enrollment);
+        await expect(client.acceptInvitation({ invitationToken: 't', password: 'p' }, CLIENT)).resolves.toEqual(
+            enrollment,
+        );
+    });
+
+    it('treats a challenge missing its id or methods as identity failing', async () => {
+        for (const broken of [
+            { twoFactor: { methods: ['totp'], expiresAt: 'x' } },
+            { twoFactor: { challengeId: 'ch-1', methods: [], expiresAt: 'x' } },
+            { twoFactorEnrollment: { expiresAt: 'x' } },
+        ]) {
+            const { http } = identityAnswering(200, broken);
+
+            await expect(new BffIdentityClient(OPTIONS, http).login(LOGIN, CLIENT)).rejects.toBeInstanceOf(
+                ExternalServiceException,
+            );
+        }
+    });
+
+    it('sends the second step with the challenge id and answers the session', async () => {
+        const { http, calls } = identityAnswering(200, SESSION);
+        const body = { challengeId: 'ch-1', method: TwoFactorMethod.TOTP, code: '123456' };
+
+        await expect(new BffIdentityClient(OPTIONS, http).completeTwoFactor(body, CLIENT)).resolves.toEqual(SESSION);
+        expect(calls[0]).toMatchObject({
+            method: 'POST',
+            url: 'http://identity/api/v1/auth/login/two-factor',
+            data: body,
+        });
+    });
+
+    it('relays a wrong code with its reason', async () => {
+        const refusal = {
+            error: { code: 'UNAUTHENTICATED', message: 'Wrong code', details: { reason: 'two-factor-code-incorrect' } },
+        };
+        const { http } = identityAnswering(401, refusal);
+
+        await expect(
+            new BffIdentityClient(OPTIONS, http).completeTwoFactor(
+                { challengeId: 'ch-1', method: TwoFactorMethod.TOTP, code: '000000' },
+                CLIENT,
+            ),
+        ).rejects.toMatchObject({ status: 401, details: { reason: 'two-factor-code-incorrect' } });
+    });
+
+    it('relays a settings call with the bearer, answering identity’s status and body', async () => {
+        const setup = {
+            setupId: 's-1',
+            secret: 'SECRET',
+            otpauthUri: 'otpauth://x',
+            qrCodeSvg: '<svg/>',
+            expiresAt: 'x',
+        };
+        const { http, calls } = identityAnswering(201, setup);
+
+        await expect(
+            new BffIdentityClient(OPTIONS, http).relayTwoFactor('POST', '/totp/setup', 'access-1', CLIENT, {
+                password: 'p',
+            }),
+        ).resolves.toEqual({ status: 201, body: setup });
+        expect(calls[0]).toMatchObject({
+            method: 'POST',
+            url: 'http://identity/api/v1/auth/me/two-factor/totp/setup',
+            headers: { authorization: 'Bearer access-1' },
+            data: { password: 'p' },
+        });
+    });
+
+    it('relays a 401 that names a reason as a refusal, not as a token to refresh', async () => {
+        const { http } = identityAnswering(401, {
+            error: { code: 'UNAUTHENTICATED', message: 'Wrong code', details: { reason: 'two-factor-code-incorrect' } },
+        });
+
+        await expect(
+            new BffIdentityClient(OPTIONS, http).relayTwoFactor('DELETE', '/totp', 'access-1', CLIENT, {}),
+        ).rejects.toMatchObject({ status: 401, details: { reason: 'two-factor-code-incorrect' } });
+    });
+
+    it('tells a refresh the workspace now requires two-factor from one that is simply refused', async () => {
+        const enrollment = identityAnswering(401, {
+            error: { code: 'UNAUTHENTICATED', message: 'x', details: { reason: 'two-factor-enrollment-required' } },
+        });
+        const plain = identityAnswering(401, { error: { code: 'UNAUTHENTICATED', message: 'x' } });
+
+        await expect(new BffIdentityClient(OPTIONS, enrollment.http).refresh('r', CLIENT)).resolves.toBe(
+            'enrollment-required',
+        );
+        await expect(new BffIdentityClient(OPTIONS, plain.http).refresh('r', CLIENT)).resolves.toBe('rejected');
+    });
+
+    it('asks for an emailed code with the challenge and the page’s language', async () => {
+        const { http, calls } = identityAnswering(204, '');
+
+        await new BffIdentityClient(OPTIONS, http).sendTwoFactorEmailCode(
+            { challengeId: 'ch-1', localeCode: 'ka' },
+            CLIENT,
+        );
+
+        expect(calls[0]).toMatchObject({
+            url: 'http://identity/api/v1/auth/login/two-factor/email-code',
+            data: { challengeId: 'ch-1', localeCode: 'ka' },
+        });
+    });
+
+    it('answers REJECTED for a 401 on a settings call, so the caller can refresh', async () => {
+        const { http } = identityAnswering(401, { error: { code: 'UNAUTHENTICATED', message: 'x' } });
+
+        await expect(new BffIdentityClient(OPTIONS, http).relayTwoFactor('GET', '', 'access-1', CLIENT)).resolves.toBe(
+            'rejected',
         );
     });
 });

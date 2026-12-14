@@ -1,3 +1,5 @@
+import type { TwoFactorMethod } from '@iveri/contracts/identity';
+
 /** Injection token for the resolved {@link BffSessionModuleOptions}. */
 export const BFF_SESSION_MODULE_OPTIONS = Symbol('BFF_SESSION_MODULE_OPTIONS');
 
@@ -43,3 +45,41 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 `;
+
+/**
+ * Appended to the session cookie's name for the pre-session cookie that carries a sign-in waiting
+ * for its second step: `gym_web` → `gym_web_2fa`. A `__Host-` session cookie therefore names a
+ * `__Host-` pre-session cookie too, with the same guarantees.
+ */
+export const BFF_PENDING_SIGN_IN_COOKIE_SUFFIX = '_2fa';
+
+/**
+ * Bounds on how long a sign-in waits for its second step, in seconds. Identity's `expiresAt` is
+ * the real limit; these keep a clock disagreement from either dropping a challenge identity still
+ * honours (the floor) or keeping a credential in Redis longer than any challenge lasts (the cap).
+ */
+export const BFF_PENDING_SIGN_IN_MIN_SECONDS = 30;
+export const BFF_PENDING_SIGN_IN_MAX_SECONDS = 1_800;
+
+/**
+ * The second-step methods identity offers, as plain strings for validation. Kept beside the
+ * contracts' `TwoFactorMethod` rather than read from it at runtime, so a BFF on an older
+ * `@iveri/contracts` still loads this entry point; `satisfies` fails the build if they disagree.
+ */
+export const BFF_TWO_FACTOR_METHODS = [
+    'totp',
+    'email',
+    'recovery-code',
+] as const satisfies readonly `${TwoFactorMethod}`[];
+
+/**
+ * Identity's refusal for a sign-in whose second step can no longer be completed, which the BFF
+ * also answers when it holds no pending sign-in for the browser: one reason, one sentence.
+ */
+export const BFF_TWO_FACTOR_CHALLENGE_EXPIRED = 'two-factor-challenge-expired';
+
+/** Identity's refusals after which the challenge is dead and the person starts again. */
+export const BFF_TWO_FACTOR_TERMINAL_REFUSALS: readonly string[] = [
+    BFF_TWO_FACTOR_CHALLENGE_EXPIRED,
+    'two-factor-attempts-exhausted',
+];

@@ -4,8 +4,12 @@ import type {
     AuthSession,
     AuthTokens,
     LoginBody,
+    LoginResult,
     Principal,
     RegisterShopperBody,
+    RequestTwoFactorEmailCodeBody,
+    TwoFactorMethod,
+    VerifyTwoFactorLoginBody,
 } from '@iveri/contracts/identity';
 import { HttpService } from '@nestjs/axios';
 import { Inject, Injectable, Logger } from '@nestjs/common';
@@ -17,12 +21,25 @@ import { ExternalServiceException } from '../exception/external-service.exceptio
 import { ServiceUnavailableException } from '../exception/service-unavailable.exception.js';
 
 import type { BffForwardedClient } from './bff-forwarded-client.interface.js';
+import type { BffRelayedAnswer } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import { BFF_SESSION_MODULE_OPTIONS } from './bff.constant.js';
 import { UpstreamRefusalException } from './upstream-refusal.exception.js';
 
 /** Identity refused a credential the session held: the session is over. */
 export const REJECTED = 'rejected';
+
+/**
+ * Identity refused to refresh a session begun with a password alone, because the workspace now
+ * requires two-factor: the session is over, and the next sign-in sets two-factor up.
+ */
+export const ENROLLMENT_REQUIRED = 'enrollment-required';
+
+/** The reason identity gives for {@link ENROLLMENT_REQUIRED}. */
+export const TWO_FACTOR_ENROLLMENT_REQUIRED_REASON = 'two-factor-enrollment-required';
+
+/** The path of identity's own two-factor settings, which the BFF relays one to one. */
+export const IDENTITY_TWO_FACTOR_PATH = '/api/v1/auth/me/two-factor';
 
 /**
  * The calls a browser session makes to `iveri-identity-api`, and nothing else.
@@ -46,16 +63,18 @@ export class BffIdentityClient {
         this.baseUrl = options.identityApiUrl.replace(/\/+$/, '');
     }
 
-    async login(body: LoginBody, client: BffForwardedClient): Promise<AuthSession> {
+    /** A session, or, when the workspace or the person has two-factor on, the step still missing. */
+    async login(body: LoginBody, client: BffForwardedClient): Promise<LoginResult> {
         const response = await this.send('POST', '/api/v1/auth/login', client, { data: body });
 
-        return narrowIdentitySession(this.expectSuccess(response));
+        return narrowIdentitySignIn(this.expectSuccess(response));
     }
 
-    async register(body: RegisterShopperBody, client: BffForwardedClient): Promise<AuthSession> {
+    /** A session, or, when the workspace or the person has two-factor on, the step still missing. */
+    async register(body: RegisterShopperBody, client: BffForwardedClient): Promise<LoginResult> {
         const response = await this.send('POST', '/api/v1/auth/register', client, { data: body });
 
-        return narrowIdentitySession(this.expectSuccess(response));
+        return narrowIdentitySignIn(this.expectSuccess(response));
     }
 
     /**
@@ -63,10 +82,57 @@ export class BffIdentityClient {
      * and answers **with a session of its own**, which the caller adopts rather than signing in a
      * second time with the password just chosen.
      */
-    async acceptInvitation(body: AcceptInvitationBody, client: BffForwardedClient): Promise<AuthSession> {
+    async acceptInvitation(body: AcceptInvitationBody, client: BffForwardedClient): Promise<LoginResult> {
         const response = await this.send('POST', '/api/v1/auth/accept-invitation', client, { data: body });
 
+        return narrowIdentitySignIn(this.expectSuccess(response));
+    }
+
+    /** The second step of a sign-in: a code against the challenge identity issued. */
+    async completeTwoFactor(body: VerifyTwoFactorLoginBody, client: BffForwardedClient): Promise<AuthSession> {
+        const response = await this.send('POST', '/api/v1/auth/login/two-factor', client, { data: body });
+
         return narrowIdentitySession(this.expectSuccess(response));
+    }
+
+    /** Asks identity to email the person a code for the challenge. */
+    async sendTwoFactorEmailCode(body: RequestTwoFactorEmailCodeBody, client: BffForwardedClient): Promise<void> {
+        const response = await this.send('POST', '/api/v1/auth/login/two-factor/email-code', client, {
+            data: body,
+        });
+
+        this.expectSuccess(response);
+    }
+
+    /**
+     * One of identity's two-factor settings routes, under `/auth/me/two-factor`, with a bearer:
+     * the session's access token, or the enrollment token of a sign-in that must set two-factor
+     * up first. Answers identity's 2xx status and body as they came, since the BFF reshapes
+     * nothing here; a 401 with no `details.reason` is {@link REJECTED}, so the caller can refresh
+     * once, and any other 4xx (a 401 naming a reason included) is relayed as a refusal.
+     *
+     * The body can hold a password, a code, a TOTP secret and recovery codes; none of it is
+     * logged, here or in {@link send}.
+     */
+    async relayTwoFactor(
+        method: Method,
+        subPath: string,
+        bearer: string,
+        client: BffForwardedClient,
+        body?: unknown,
+    ): Promise<BffRelayedAnswer | typeof REJECTED> {
+        const response = await this.send(method, `${IDENTITY_TWO_FACTOR_PATH}${subPath}`, client, {
+            accessToken: bearer,
+            data: body,
+        });
+
+        // A 401 naming a reason is identity refusing what the person typed (a wrong code, say) and
+        // reaches the browser as such; a bare 401 is the bearer no longer accepted, refreshed once.
+        if (response.status === 401 && !hasRefusalReason(response.data)) {
+            return REJECTED;
+        }
+
+        return { status: response.status, body: this.expectSuccess(response) };
     }
 
     /**
@@ -74,11 +140,16 @@ export class BffIdentityClient {
      * and the session cannot be saved. Anything else that is not a success is an outage, and the
      * session is kept for the next attempt.
      */
-    async refresh(refreshToken: string, client: BffForwardedClient): Promise<AuthTokens | typeof REJECTED> {
+    async refresh(
+        refreshToken: string,
+        client: BffForwardedClient,
+    ): Promise<AuthTokens | typeof REJECTED | typeof ENROLLMENT_REQUIRED> {
         const response = await this.send('POST', '/api/v1/auth/refresh', client, { data: { refreshToken } });
 
         if (response.status === 401) {
-            return REJECTED;
+            return refusalReason(response.data) === TWO_FACTOR_ENROLLMENT_REQUIRED_REASON
+                ? ENROLLMENT_REQUIRED
+                : REJECTED;
         }
 
         return narrowTokens(this.expectSuccess(response));
@@ -199,4 +270,63 @@ export const narrowIdentitySession = (body: unknown): AuthSession => {
     const session: Maybe<Record<string, unknown>> = isObject(body) ? body : null;
 
     return { principal: narrowPrincipal(session?.principal), tokens: narrowTokens(session?.tokens) };
+};
+
+const refusalReason = (body: unknown): Maybe<string> =>
+    isObject(body) &&
+    isObject(body.error) &&
+    isObject(body.error.details) &&
+    typeof body.error.details.reason === 'string'
+        ? body.error.details.reason
+        : null;
+
+const hasRefusalReason = (body: unknown): boolean => refusalReason(body) !== null;
+
+const isNonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+
+/**
+ * Identity's answer to a sign-in, narrowed: a challenge, an enrollment, or a session. A challenge
+ * or an enrollment missing any part is identity failing (502), never a sign-in half started.
+ */
+export const narrowIdentitySignIn = (body: unknown): LoginResult => {
+    if (isObject(body) && 'twoFactor' in body) {
+        const challenge = body.twoFactor;
+
+        if (
+            !isObject(challenge) ||
+            !isNonEmptyString(challenge.challengeId) ||
+            !isNonEmptyString(challenge.expiresAt) ||
+            !Array.isArray(challenge.methods) ||
+            challenge.methods.length === 0 ||
+            !challenge.methods.every(isNonEmptyString)
+        ) {
+            throw new ExternalServiceException('iveri-identity-api answered an unusable two-factor challenge');
+        }
+
+        return {
+            twoFactor: {
+                challengeId: challenge.challengeId,
+                methods: challenge.methods as TwoFactorMethod[],
+                expiresAt: challenge.expiresAt,
+            },
+        };
+    }
+
+    if (isObject(body) && 'twoFactorEnrollment' in body) {
+        const enrollment = body.twoFactorEnrollment;
+
+        if (
+            !isObject(enrollment) ||
+            !isNonEmptyString(enrollment.enrollmentToken) ||
+            !isNonEmptyString(enrollment.expiresAt)
+        ) {
+            throw new ExternalServiceException('iveri-identity-api answered an unusable two-factor enrollment');
+        }
+
+        return {
+            twoFactorEnrollment: { enrollmentToken: enrollment.enrollmentToken, expiresAt: enrollment.expiresAt },
+        };
+    }
+
+    return narrowIdentitySession(body);
 };
