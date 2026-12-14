@@ -1,3 +1,4 @@
+import { ErrorCode } from '@iveri/contracts';
 import type { AuthSession, AuthTokens, Principal } from '@iveri/contracts/identity';
 import {
     Body,
@@ -25,7 +26,8 @@ import { RedisModule } from '../redis/redis.module.js';
 import { RedisService } from '../redis/redis.service.js';
 
 import { BffCsrfGuard } from './bff-csrf.guard.js';
-import { BffIdentityClient, REJECTED } from './bff-identity.client.js';
+import { BffIdentityClient, type BffIdentitySignIn, REJECTED } from './bff-identity.client.js';
+import type { BffRelayedAnswer, BffSignInAnswer } from './bff-pending-sign-in.interface.js';
 import { BffRegistrationController } from './bff-registration.controller.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import { BffSessionStore } from './bff-session-store.service.js';
@@ -34,6 +36,7 @@ import { BffSessionGuard } from './bff-session.guard.js';
 import { BffSessionModule } from './bff-session.module.js';
 import { BffSessionService } from './bff-session.service.js';
 import { BFF_CSRF_HEADER } from './bff.constant.js';
+import { UpstreamRefusalException } from './upstream-refusal.exception.js';
 
 /**
  * The module against a real Redis in Testcontainers, behind a real Nest HTTP app.
@@ -76,18 +79,58 @@ class FakeIdentity {
         return tokens;
     }
 
-    async login(): Promise<AuthSession> {
+    /** Two-factor on for the person: sign-in answers a challenge whose code is 123456. */
+    twoFactorOn = false;
+    twoFactorCompletions = 0;
+    relayedBearers: string[] = [];
+
+    async login(): Promise<BffIdentitySignIn> {
         await Promise.resolve();
         this.loginCalls += 1;
+
+        if (this.twoFactorOn) {
+            return {
+                twoFactor: {
+                    challengeId: 'challenge-secret',
+                    methods: ['totp', 'recovery-code'],
+                    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+                },
+            };
+        }
 
         return { principal: PRINCIPAL, tokens: this.issue() };
     }
 
-    async register(): Promise<AuthSession> {
+    async completeTwoFactor(body: { challengeId: string; code: string }): Promise<AuthSession> {
+        await Promise.resolve();
+
+        if (body.challengeId !== 'challenge-secret' || body.code !== '123456') {
+            throw new UpstreamRefusalException(401, ErrorCode.UNAUTHENTICATED, 'The code is not right', {
+                reason: 'two-factor-code-incorrect',
+            });
+        }
+
+        this.twoFactorCompletions += 1;
+
+        return { principal: PRINCIPAL, tokens: this.issue() };
+    }
+
+    async sendTwoFactorEmailCode(): Promise<void> {
+        await Promise.resolve();
+    }
+
+    async relayTwoFactor(_method: string, _subPath: string, bearer: string): Promise<BffRelayedAnswer> {
+        await Promise.resolve();
+        this.relayedBearers.push(bearer);
+
+        return { status: 200, body: { totp: true, email: false, recoveryCodesLeft: 10 } };
+    }
+
+    async register(): Promise<BffIdentitySignIn> {
         return this.login();
     }
 
-    async acceptInvitation(): Promise<AuthSession> {
+    async acceptInvitation(): Promise<BffIdentitySignIn> {
         await Promise.resolve();
         this.invitationCalls += 1;
 
@@ -141,7 +184,7 @@ class InvitationController {
         @Req() request: Request,
         @Res({ passthrough: true }) response: ExpressResponse,
         @Body() body: AcceptInvitationBodyDto,
-    ): Promise<Principal> {
+    ): Promise<BffSignInAnswer> {
         return this.sessionService.acceptInvitation(request, response, body);
     }
 }
@@ -354,6 +397,209 @@ describe('BffSessionModule against a real Redis', () => {
             expect(response.status).toBe(403);
             expect(response.headers.get('set-cookie')).toBeNull();
             expect(identity.invitationCalls).toBe(0);
+        });
+    });
+
+    describe('two-factor sign-in', () => {
+        const STEP = { method: 'totp', code: '123456' };
+
+        /** The password step, answering the pre-session cookie as `name=value`. */
+        const firstStep = async (): Promise<{ response: Response; pending: string }> => {
+            identity.twoFactorOn = true;
+            const response = await post(`${await baseUrl(first)}/session/sign-in`, browserHeaders, SIGN_IN);
+
+            return { response, pending: (response.headers.get('set-cookie') ?? '').split(';')[0] ?? '' };
+        };
+
+        it('answers the methods, sets only a Strict pre-session cookie, and creates no session', async () => {
+            const { response, pending } = await firstStep();
+            const body = await response.text();
+
+            expect(response.status).toBe(200);
+            expect(JSON.parse(body)).toEqual({
+                twoFactor: { methods: ['totp', 'recovery-code'], expiresAt: expect.any(String) },
+            });
+            expect(body).not.toContain('challenge-secret');
+            expect(response.headers.get('set-cookie')).toMatch(
+                /^test_web_2fa=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=(29\d|300); HttpOnly; SameSite=Strict$/,
+            );
+            expect(response.headers.get('cache-control')).toBe('no-store');
+            // The pre-session cookie is not a session, on any replica.
+            expect((await fetch(`${await baseUrl(second)}/session/me`, { headers: { cookie: pending } })).status).toBe(
+                401,
+            );
+        });
+
+        it('keeps the challenge in Redis only as long as identity’s, under a hashed key', async () => {
+            const { pending } = await firstStep();
+            const store = first.get(BffSessionStore);
+            const key = store.keyOfPending(pending.split('=')[1] ?? '');
+            const client = first.get(RedisService).getClient()!;
+
+            expect(key).not.toContain(pending.split('=')[1]);
+            expect(await client.ttl(key)).toBeGreaterThan(290);
+            expect(await client.ttl(key)).toBeLessThanOrEqual(300);
+        });
+
+        it('turns the right code into a session on another replica, exactly as a sign-in does', async () => {
+            const { pending } = await firstStep();
+            const response = await post(
+                `${await baseUrl(second)}/session/sign-in/two-factor`,
+                { ...browserHeaders, cookie: pending },
+                STEP,
+            );
+            const setCookies = response.headers.getSetCookie();
+            const cookie = (setCookies.find((value) => value.startsWith('test_web=')) ?? '').split(';')[0] ?? '';
+
+            expect(response.status).toBe(200);
+            await expect(response.text()).resolves.not.toMatch(/access-|refresh-|challenge-secret/);
+            expect(setCookies).toContain('test_web_2fa=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict');
+            expect(setCookies.find((value) => value.startsWith('test_web='))).toMatch(
+                /^test_web=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=3600; HttpOnly; SameSite=Lax$/,
+            );
+            expect((await fetch(`${await baseUrl(first)}/session/me`, { headers: { cookie } })).status).toBe(200);
+        });
+
+        it('passes a wrong code’s reason through, creates nothing, and lets the person try again', async () => {
+            const { pending } = await firstStep();
+            const wrong = await post(
+                `${await baseUrl(first)}/session/sign-in/two-factor`,
+                { ...browserHeaders, cookie: pending },
+                { method: 'totp', code: '000000' },
+            );
+
+            expect(wrong.status).toBe(401);
+            await expect(wrong.json()).resolves.toMatchObject({
+                error: { details: { reason: 'two-factor-code-incorrect' } },
+            });
+            expect(wrong.headers.get('set-cookie')).toBeNull();
+
+            const right = await post(
+                `${await baseUrl(first)}/session/sign-in/two-factor`,
+                { ...browserHeaders, cookie: pending },
+                STEP,
+            );
+            expect(right.status).toBe(200);
+        });
+
+        it('is single use: the pre-session cookie cannot complete a second time', async () => {
+            const { pending } = await firstStep();
+            const url = `${await baseUrl(first)}/session/sign-in/two-factor`;
+
+            expect((await post(url, { ...browserHeaders, cookie: pending }, STEP)).status).toBe(200);
+            const again = await post(url, { ...browserHeaders, cookie: pending }, STEP);
+
+            expect(again.status).toBe(401);
+            await expect(again.json()).resolves.toMatchObject({
+                error: { details: { reason: 'two-factor-challenge-expired' } },
+            });
+        });
+
+        it('starts one session from two concurrent completions on two replicas', async () => {
+            const { pending } = await firstStep();
+            const answers = await Promise.all(
+                [first, second].map(async (app) =>
+                    post(
+                        `${await baseUrl(app)}/session/sign-in/two-factor`,
+                        { ...browserHeaders, cookie: pending },
+                        STEP,
+                    ),
+                ),
+            );
+
+            expect(answers.map((answer) => answer.status).sort()).toEqual([200, 401]);
+        });
+
+        it('forgets the challenge when its pre-session expires in Redis', async () => {
+            const { pending } = await firstStep();
+            const store = first.get(BffSessionStore);
+            const client = first.get(RedisService).getClient()!;
+            await client.pexpire(store.keyOfPending(pending.split('=')[1] ?? ''), 50);
+            await new Promise((resolve) => setTimeout(resolve, 150));
+
+            const response = await post(
+                `${await baseUrl(first)}/session/sign-in/two-factor`,
+                { ...browserHeaders, cookie: pending },
+                STEP,
+            );
+
+            expect(response.status).toBe(401);
+            await expect(response.json()).resolves.toMatchObject({
+                error: { details: { reason: 'two-factor-challenge-expired' } },
+            });
+            expect(identity.twoFactorCompletions).toBe(0);
+        });
+
+        it('refuses the second step and the email code from another origin, and without the header', async () => {
+            const { pending } = await firstStep();
+
+            for (const path of ['/session/sign-in/two-factor', '/session/sign-in/two-factor/email-code']) {
+                const foreign = await post(
+                    `${await baseUrl(first)}${path}`,
+                    { origin: 'https://evil.example.com', [BFF_CSRF_HEADER]: '1', cookie: pending },
+                    STEP,
+                );
+                const headerless = await post(
+                    `${await baseUrl(first)}${path}`,
+                    { origin: ALLOWED_ORIGIN, cookie: pending },
+                    STEP,
+                );
+
+                expect(foreign.status).toBe(403);
+                expect(headerless.status).toBe(403);
+            }
+
+            expect(identity.twoFactorCompletions).toBe(0);
+        });
+
+        it('relays the email code request with 204', async () => {
+            const { pending } = await firstStep();
+            const response = await post(`${await baseUrl(first)}/session/sign-in/two-factor/email-code`, {
+                ...browserHeaders,
+                cookie: pending,
+            });
+
+            expect(response.status).toBe(204);
+        });
+    });
+
+    describe('two-factor settings', () => {
+        it('relays with the session’s token, never cached', async () => {
+            const cookie = await signIn();
+            const response = await fetch(`${await baseUrl(first)}/session/two-factor`, { headers: { cookie } });
+
+            expect(response.status).toBe(200);
+            expect(response.headers.get('cache-control')).toBe('no-store');
+            await expect(response.json()).resolves.toEqual({ totp: true, email: false, recoveryCodesLeft: 10 });
+            expect(identity.relayedBearers).toEqual(['access-1']);
+        });
+
+        it('needs a session', async () => {
+            expect((await fetch(`${await baseUrl(first)}/session/two-factor`)).status).toBe(401);
+        });
+
+        it('refuses a change from another origin carrying the victim’s cookie', async () => {
+            const cookie = await signIn();
+            const response = await fetch(`${await baseUrl(first)}/session/two-factor/totp`, {
+                method: 'DELETE',
+                headers: { 'content-type': 'application/json', origin: 'https://evil.example.com', cookie },
+                body: JSON.stringify({ password: 'p', code: '123456' }),
+            });
+
+            expect(response.status).toBe(403);
+            expect(identity.relayedBearers).toEqual([]);
+        });
+
+        it('relays a change with its body from the page', async () => {
+            const cookie = await signIn();
+            const response = await fetch(`${await baseUrl(first)}/session/two-factor/totp`, {
+                method: 'DELETE',
+                headers: { 'content-type': 'application/json', ...browserHeaders, cookie },
+                body: JSON.stringify({ password: 'p', code: '123456' }),
+            });
+
+            expect(response.status).toBe(200);
+            expect(identity.relayedBearers).toEqual(['access-1']);
         });
     });
 

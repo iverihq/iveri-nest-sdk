@@ -1,10 +1,10 @@
-import type { Principal } from '@iveri/contracts/identity';
 import { Body, Controller, HttpCode, HttpStatus, Post, Req, Res } from '@nestjs/common';
 import { ApiCreatedResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 
 import { Public } from '../auth/public.decorator.js';
 
+import type { BffSignInAnswer } from './bff-pending-sign-in.interface.js';
 import { BffSessionService } from './bff-session.service.js';
 import { BffRegisterInputDto } from './dto/bff-register.input.dto.js';
 
@@ -22,7 +22,7 @@ export class BffRegistrationController {
     constructor(private readonly sessionService: BffSessionService) {}
 
     @ApiOperation({ summary: 'Register and sign in', description: 'Creates the account at identity and signs it in.' })
-    @ApiCreatedResponse({ description: 'The principal' })
+    @ApiCreatedResponse({ description: 'The principal, or the second step still needed, as at sign-in' })
     @Public()
     @Post('register')
     @HttpCode(HttpStatus.CREATED)
@@ -30,7 +30,7 @@ export class BffRegistrationController {
         @Req() request: Request,
         @Res({ passthrough: true }) response: Response,
         @Body() body: BffRegisterInputDto,
-    ): Promise<Principal> {
+    ): Promise<BffSignInAnswer> {
         return this.sessionService.register(request, response, body);
     }
 }

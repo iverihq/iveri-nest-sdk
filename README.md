@@ -829,7 +829,7 @@ app.set('trust proxy', trustedProxies); // so request.ip is the browser behind y
 ```
 
 **Routes** (under the BFF's prefix; every answer is a `Principal` from `@iveri/contracts/identity`,
-never a token):
+or the second step still needed — see [Two-factor](#two-factor-2026-12-14) — never a token):
 
 | Route                                                  | Body                  | Answer                                                       |
 | ------------------------------------------------------ | --------------------- | ------------------------------------------------------------ |
@@ -904,6 +904,74 @@ its first refresh. No route is mounted for it: the page that accepts an invitati
 account screens. A password reset is not one of these routes: identity answers it with 204 and
 revokes every token the person holds, so the person signs in once afterwards.
 
+### Two-factor (2026-12-14)
+
+A sign-in can need a second step, and a workspace can require two-factor of a person who has none.
+Every BFF that lists `BffSessionController` gets both by upgrading the SDK; nothing in the BFF
+changes. `BffTwoFactorService` holds it.
+
+**`POST /session/sign-in` answers one of three shapes** (`BffSignInAnswer`); so do
+`POST /session/register` and `acceptInvitation`, so neither a registration nor an invitation skips
+the second factor:
+
+| Answer                                   | Meaning                                                            |
+| ---------------------------------------- | ------------------------------------------------------------------ |
+| a `Principal`                            | signed in, session cookie set, as before                           |
+| `{ twoFactor: { methods, expiresAt } }`  | the password was right; a code must follow. **No session yet**     |
+| `{ twoFactorEnrollment: { expiresAt } }` | the workspace requires two-factor; set it up first. **No session** |
+
+A client tells them apart by the `twoFactor` and `twoFactorEnrollment` keys. The second step:
+
+| Route                                                      | Body                | Answer                                                      |
+| ---------------------------------------------------------- | ------------------- | ----------------------------------------------------------- |
+| `POST /session/sign-in/two-factor`                         | `{ method, code }`  | 200 principal, sets the session cookie                      |
+| `POST /session/sign-in/two-factor/email-code`              | none                | 204, identity emails a code                                 |
+| `GET /session/sign-in/two-factor-enrollment`               | none                | identity's two-factor status, under the enrollment token    |
+| `POST /session/sign-in/two-factor-enrollment/totp/setup`   | `{ password? }`     | `{ setupId, secret, otpauthUri, qrCodeSvg, expiresAt }`     |
+| `POST /session/sign-in/two-factor-enrollment/totp/confirm` | `{ setupId, code }` | 200 `{ recoveryCodes, principal }`, sets the session cookie |
+
+And the signed-in person's own settings, one to one with identity's `/auth/me/two-factor/*`, with the
+session's access token (refreshed once on a 401), answered with identity's status and body:
+
+| Route                                     | Body                 |
+| ----------------------------------------- | -------------------- |
+| `GET /session/two-factor`                 | none                 |
+| `POST /session/two-factor/totp/setup`     | `{ password }`       |
+| `POST /session/two-factor/totp/confirm`   | `{ setupId, code }`  |
+| `DELETE /session/two-factor/totp`         | `{ password, code }` |
+| `POST /session/two-factor/email`          | `{ password }`       |
+| `DELETE /session/two-factor/email`        | `{ password, code }` |
+| `POST /session/two-factor/recovery-codes` | `{ password, code }` |
+
+Every unsafe one is CSRF-checked like sign-in. Every answer that can carry a secret, a QR code or
+recovery codes is `Cache-Control: no-store`, and none of those bodies is logged anywhere.
+
+**The challenge id and the enrollment token stay in the BFF, behind a pre-session cookie.** Identity
+issues them to this BFF for this browser; handing them to the page would put a sign-in credential
+where any script on it can read it, which is the one thing a BFF exists to prevent, and would let a
+challenge be finished from another browser. Instead:
+
+- **`<cookie.name>_2fa`** (`__Host-hr_web_2fa` beside `__Host-hr_web`), 32 random bytes,
+  `HttpOnly; SameSite=Strict; Path=/`, `Secure` as the session cookie is, and `Max-Age` as long as
+  identity's challenge lasts. **Strict** because the second step is always a request from the BFF's
+  own page, never a link someone follows.
+- **The record** is in Redis under `<namespace>:bff:pending-sign-in:{sha256 of the id}`, living until
+  identity's `expiresAt` (floored at 30 s and capped at 30 min, so a clock disagreement neither drops
+  a live challenge nor keeps one for long). It names no session and opens nothing: every session
+  route still answers 401 with it.
+- **Single use.** The record is deleted before the session starts, and only the request that deleted
+  it starts one. A second request that completed the same challenge at identity (a double click, two
+  tabs, two replicas) has its fresh tokens revoked and hears 401 `two-factor-challenge-expired`.
+- **A challenge ends the session the browser already had**, as a completed sign-in does: the person
+  at the keyboard has said they are somebody else.
+- **Identity's refusals pass through with `details.reason`.** `two-factor-code-incorrect` keeps the
+  challenge for another try; `two-factor-challenge-expired` and `two-factor-attempts-exhausted`
+  forget it (and clear its cookie), so the next try starts from the password. With no pending
+  sign-in at all the BFF answers 401 `two-factor-challenge-expired` itself, so a client words both
+  the same way; a code sent while setup is required answers 401 `two-factor-enrollment-required`.
+  A wrong code is a **401 that is not the end of a session**: a client must not read it as signed out.
+- Sign-out forgets a pending sign-in too.
+
 The decisions:
 
 - **The cookie** is `HttpOnly; SameSite=Lax; Path=/; Max-Age=<session>`, `Secure` unless turned off
@@ -936,8 +1004,9 @@ The decisions:
 
 Tests: `pnpm test` runs the unit specs; `pnpm test:redis` starts Redis in Testcontainers for
 `*.redis.spec.ts` (a real Nest app with two replicas: cookie flags, CSRF through the guard,
-single-flight refresh, the lock's holder rule, an invitation adopted with no second sign-in, 503 once
-Redis stops).
+single-flight refresh, the lock's holder rule, an invitation adopted with no second sign-in, a
+two-factor challenge turned into a session on another replica, the pre-session cookie's flags, expiry
+and single use, CSRF on every new route, 503 once Redis stops).
 
 ## `outbox/` — claim, publish, retry, dead-letter
 

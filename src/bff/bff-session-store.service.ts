@@ -7,6 +7,7 @@ import type { Redis } from 'ioredis';
 import { ServiceUnavailableException } from '../exception/service-unavailable.exception.js';
 import { RedisService } from '../redis/redis.service.js';
 
+import type { BffPendingSignInRecord } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import type { BffSessionRecord } from './bff-session-record.interface.js';
 import { BFF_RELEASE_LOCK_SCRIPT, BFF_SESSION_MODULE_OPTIONS } from './bff.constant.js';
@@ -110,6 +111,49 @@ export class BffSessionStore implements OnModuleInit {
         await this.run((client) => client.del(key));
     }
 
+    /** The Redis key of a pending sign-in, from the id its pre-session cookie carries. */
+    keyOfPending(pendingId: string): string {
+        const digest = createHash('sha256').update(pendingId).digest('base64url');
+
+        return `${this.options.namespace}:bff:pending-sign-in:{${digest}}`;
+    }
+
+    /** Writes a sign-in waiting for its second step, living exactly `ttlSeconds`. */
+    async createPending(pendingId: string, record: BffPendingSignInRecord, ttlSeconds: number): Promise<void> {
+        const key = this.keyOfPending(pendingId);
+
+        await this.run((client) => client.set(key, JSON.stringify(record), 'EX', Math.max(1, Math.floor(ttlSeconds))));
+    }
+
+    async readPending(pendingId: string): Promise<Maybe<BffPendingSignInRecord>> {
+        const key = this.keyOfPending(pendingId);
+        const raw = await this.run((client) => client.get(key));
+
+        if (raw === null) {
+            return null;
+        }
+
+        const record = parsePendingRecord(raw);
+
+        if (!record) {
+            this.logger.warn({ message: 'Discarded an unreadable pending sign-in' });
+            await this.removePending(pendingId);
+        }
+
+        return record;
+    }
+
+    /**
+     * Deletes a pending sign-in and answers **whether this call was the one that deleted it**.
+     * That is what makes the second step single use: of two requests that both completed it at
+     * identity, exactly one sees `true`, and the other's session is thrown away.
+     */
+    async removePending(pendingId: string): Promise<boolean> {
+        const key = this.keyOfPending(pendingId);
+
+        return (await this.run((client) => client.del(key))) === 1;
+    }
+
     /**
      * Takes the session's refresh lock, or answers `null` when another request holds it.
      *
@@ -185,4 +229,40 @@ const parseRecord = (raw: string): Maybe<BffSessionRecord> => {
     }
 
     return value as BffSessionRecord;
+};
+
+/** Narrows a stored pending sign-in, so nothing another writer left is trusted. */
+const parsePendingRecord = (raw: string): Maybe<BffPendingSignInRecord> => {
+    let value: unknown;
+
+    try {
+        value = JSON.parse(raw);
+    } catch {
+        return null;
+    }
+
+    if (typeof value !== 'object' || value === null) {
+        return null;
+    }
+
+    const record = value as Record<string, unknown>;
+
+    if (typeof record.expiresAt !== 'string') {
+        return null;
+    }
+
+    if (
+        record.kind === 'challenge' &&
+        typeof record.challengeId === 'string' &&
+        Array.isArray(record.methods) &&
+        record.methods.every((method) => typeof method === 'string')
+    ) {
+        return value as BffPendingSignInRecord;
+    }
+
+    if (record.kind === 'enrollment' && typeof record.enrollmentToken === 'string') {
+        return value as BffPendingSignInRecord;
+    }
+
+    return null;
 };

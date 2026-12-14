@@ -18,19 +18,42 @@ import { ExternalServiceException } from '../exception/external-service.exceptio
 import { ServiceUnavailableException } from '../exception/service-unavailable.exception.js';
 import { UnauthenticatedException } from '../exception/unauthenticated.exception.js';
 
-import { readSessionId, serializeClearedSessionCookie, serializeSessionCookie } from './bff-cookie.util.js';
+import {
+    pendingSignInCookieName,
+    readSessionId,
+    serializeClearedPendingSignInCookie,
+    serializeClearedSessionCookie,
+    serializePendingSignInCookie,
+    serializeSessionCookie,
+} from './bff-cookie.util.js';
 import type { BffForwardedClient } from './bff-forwarded-client.interface.js';
-import { BffIdentityClient, buildForwardingHeaders, narrowIdentitySession, REJECTED } from './bff-identity.client.js';
+import {
+    BffIdentityClient,
+    type BffIdentitySignIn,
+    buildForwardingHeaders,
+    narrowIdentitySession,
+    REJECTED,
+} from './bff-identity.client.js';
+import type { BffPendingSignInRecord, BffSignInAnswer } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import type { BffSessionRecord } from './bff-session-record.interface.js';
 import { BffSessionStore } from './bff-session-store.service.js';
 import {
     BFF_DEFAULT_REFRESH_SKEW_SECONDS,
+    BFF_PENDING_SIGN_IN_MAX_SECONDS,
+    BFF_PENDING_SIGN_IN_MIN_SECONDS,
     BFF_REFRESH_POLL_INTERVAL_MS,
     BFF_SESSION_ID_BYTES,
     BFF_SESSION_MODULE_OPTIONS,
     BFF_SESSION_REQUEST_PROPERTY,
+    BFF_TWO_FACTOR_CHALLENGE_EXPIRED,
 } from './bff.constant.js';
+
+/** A pending sign-in this request carries: the id in its pre-session cookie, and the record. */
+export interface BffLoadedPendingSignIn {
+    pendingId: string;
+    record: BffPendingSignInRecord;
+}
 
 /** What a request carries once its session has been loaded. */
 export interface BffLoadedSession {
@@ -80,17 +103,25 @@ export class BffSessionService {
      * Signs in at identity, keeps the tokens, and sets the session cookie. Answers the principal,
      * **never a token**.
      *
+     * When identity asks for a second step, **no session is created**: the challenge (or the
+     * enrollment token, when the workspace requires two-factor and the person has none) is kept in
+     * Redis behind a short-lived pre-session cookie, and the answer says only which methods are
+     * offered and until when. `BffTwoFactorService` finishes it.
+     *
      * A session the browser already had is ended first, so signing in as somebody else on a
      * shared computer never leaves the previous person's tokens behind, and an id planted before
      * sign-in is never the one that ends up authenticated.
      */
-    async signIn(request: Request, response: Response, body: LoginBody): Promise<Principal> {
-        return this.startSession(request, response, await this.identity.login(body, this.forwardedClient(request)));
+    async signIn(request: Request, response: Response, body: LoginBody): Promise<BffSignInAnswer> {
+        return this.startSignIn(request, response, await this.identity.login(body, this.forwardedClient(request)));
     }
 
-    /** Registers a self-service account (a shopper, a member) and signs it in. */
-    async register(request: Request, response: Response, body: RegisterShopperBody): Promise<Principal> {
-        return this.startSession(request, response, await this.identity.register(body, this.forwardedClient(request)));
+    /**
+     * Registers a self-service account (a shopper, a member) and signs it in, or answers the
+     * second step identity asks for, as {@link signIn} does.
+     */
+    async register(request: Request, response: Response, body: RegisterShopperBody): Promise<BffSignInAnswer> {
+        return this.startSignIn(request, response, await this.identity.register(body, this.forwardedClient(request)));
     }
 
     /**
@@ -98,9 +129,12 @@ export class BffSessionService {
      * identity session, and no second sign-in with the password the person has just chosen.
      * Identity's refusals (a used or expired link, a weak password) pass through with their
      * `details.reason`.
+     *
+     * A workspace that requires two-factor answers an enrollment here rather than a session, and
+     * it is held exactly as at sign-in: an invitation never skips the second factor.
      */
-    async acceptInvitation(request: Request, response: Response, body: AcceptInvitationBody): Promise<Principal> {
-        return this.startSession(
+    async acceptInvitation(request: Request, response: Response, body: AcceptInvitationBody): Promise<BffSignInAnswer> {
+        return this.startSignIn(
             request,
             response,
             await this.identity.acceptInvitation(body, this.forwardedClient(request)),
@@ -134,6 +168,7 @@ export class BffSessionService {
         const sessionId = readSessionId(request.headers.cookie, this.options.cookie.name);
 
         this.clearCookie(response);
+        await this.dropPendingSignIn(request, response);
 
         if (!sessionId) {
             return;
@@ -283,6 +318,66 @@ export class BffSessionService {
     }
 
     /**
+     * The sign-in this browser left waiting for its second step. **401 with `details.reason`
+     * `two-factor-challenge-expired`** when there is none: the cookie expired, the step already
+     * completed, or it never existed. Identity says the same of a challenge it no longer honours,
+     * so a client words both one way: sign in again.
+     */
+    async requirePendingSignIn(request: Request): Promise<BffLoadedPendingSignIn> {
+        const pendingId = readSessionId(request.headers.cookie, pendingSignInCookieName(this.options.cookie));
+        const record = pendingId ? await this.store.readPending(pendingId) : null;
+
+        if (!pendingId || !record) {
+            throw new UnauthenticatedException('The sign-in has expired; sign in again', {
+                reason: BFF_TWO_FACTOR_CHALLENGE_EXPIRED,
+            });
+        }
+
+        return { pendingId, record };
+    }
+
+    /**
+     * Turns a pending sign-in into a session, **once**: the record is deleted first, and only the
+     * request that deleted it starts the session. A second request that completed the same step
+     * at identity (a double click, two tabs) has its fresh tokens revoked and hears the sign-in
+     * has expired, so one challenge never yields two sessions.
+     */
+    async completePendingSignIn(
+        request: Request,
+        response: Response,
+        pending: BffLoadedPendingSignIn,
+        session: AuthSession,
+    ): Promise<Principal> {
+        const narrowed = narrowIdentitySession(session);
+
+        this.clearPendingCookie(response);
+
+        if (!(await this.store.removePending(pending.pendingId))) {
+            await this.identity
+                .logout(narrowed.tokens.refreshToken, this.forwardedClient(request))
+                .catch(() => undefined);
+
+            throw new UnauthenticatedException('The sign-in has expired; sign in again', {
+                reason: BFF_TWO_FACTOR_CHALLENGE_EXPIRED,
+            });
+        }
+
+        return this.startSession(request, response, narrowed);
+    }
+
+    /** Forgets the pending sign-in this browser carries, if any, and clears its cookie. */
+    async dropPendingSignIn(request: Request, response: Response): Promise<void> {
+        const pendingId = readSessionId(request.headers.cookie, pendingSignInCookieName(this.options.cookie));
+
+        if (!pendingId) {
+            return;
+        }
+
+        this.clearPendingCookie(response);
+        await this.store.removePending(pendingId);
+    }
+
+    /**
      * What this BFF says about the browser behind it.
      *
      * The address is `request.ip`, so it is only the browser's when this BFF's own `trust proxy`
@@ -302,6 +397,58 @@ export class BffSessionService {
 
     clearCookie(response: Response): void {
         response.append('Set-Cookie', serializeClearedSessionCookie(this.options.cookie));
+    }
+
+    private clearPendingCookie(response: Response): void {
+        response.append('Set-Cookie', serializeClearedPendingSignInCookie(this.options.cookie));
+    }
+
+    /**
+     * Whatever identity answered a sign-in with, started: a session, or a pending second step.
+     *
+     * A pending sign-in the browser already had is forgotten either way, since this one replaces
+     * it. A challenge also ends the session the browser had, exactly as a completed sign-in
+     * would: the person at the keyboard has said they are somebody else, and leaving the previous
+     * person signed in while the second step waits would hand that session to whoever is there.
+     */
+    private async startSignIn(
+        request: Request,
+        response: Response,
+        answer: BffIdentitySignIn,
+    ): Promise<BffSignInAnswer> {
+        await this.dropPendingSignIn(request, response);
+
+        if ('principal' in answer) {
+            return this.startSession(request, response, answer);
+        }
+
+        await this.endBrowserSession(request, response);
+
+        const pendingId = randomBytes(BFF_SESSION_ID_BYTES).toString('base64url');
+        const record: BffPendingSignInRecord =
+            'twoFactor' in answer
+                ? { kind: 'challenge', ...answer.twoFactor }
+                : { kind: 'enrollment', ...answer.twoFactorEnrollment };
+        const ttlSeconds = pendingTtlSeconds(record.expiresAt);
+
+        await this.store.createPending(pendingId, record, ttlSeconds);
+        response.append('Set-Cookie', serializePendingSignInCookie(this.options.cookie, pendingId, ttlSeconds));
+
+        return record.kind === 'challenge'
+            ? { twoFactor: { methods: record.methods, expiresAt: record.expiresAt } }
+            : { twoFactorEnrollment: { expiresAt: record.expiresAt } };
+    }
+
+    /** Removes the session the browser's cookie names, if any, without asking identity. */
+    private async endBrowserSession(request: Request, response: Response): Promise<void> {
+        const previous = readSessionId(request.headers.cookie, this.options.cookie.name);
+
+        if (previous) {
+            await this.store.remove(previous);
+            this.clearCookie(response);
+        }
+
+        delete (request as BffRequest)[BFF_SESSION_REQUEST_PROPERTY];
     }
 
     private async startSession(request: Request, response: Response, session: AuthSession): Promise<Principal> {
@@ -480,6 +627,20 @@ export class BffSessionService {
         return session;
     }
 }
+
+/**
+ * How long a pending sign-in is kept: until identity's `expiresAt`, within bounds, so a clock
+ * disagreement neither drops a challenge identity still honours nor keeps one for long.
+ */
+const pendingTtlSeconds = (expiresAt: string): number => {
+    const seconds = Math.ceil((Date.parse(expiresAt) - Date.now()) / 1_000);
+
+    if (!Number.isFinite(seconds)) {
+        return BFF_PENDING_SIGN_IN_MIN_SECONDS;
+    }
+
+    return Math.min(BFF_PENDING_SIGN_IN_MAX_SECONDS, Math.max(BFF_PENDING_SIGN_IN_MIN_SECONDS, seconds));
+};
 
 /** Identity unreachable (503) or failing (502), as opposed to answering: a refusal is never an outage. */
 const isIdentityOutage = (error: unknown): error is ServiceUnavailableException | ExternalServiceException =>
