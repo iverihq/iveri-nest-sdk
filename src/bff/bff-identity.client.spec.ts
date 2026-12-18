@@ -67,6 +67,47 @@ describe('BffIdentityClient.acceptInvitation', () => {
     });
 });
 
+describe('BffIdentityClient.register', () => {
+    const BODY = {
+        tenantSlug: 'baasi',
+        email: 'nino@example.com',
+        password: 'a long password',
+        firstName: 'Nino',
+        lastName: 'Beridze',
+    };
+
+    it('passes the body’s localeCode to identity untouched', async () => {
+        const { http, calls } = identityAnswering(201, SESSION);
+
+        await new BffIdentityClient(OPTIONS, http).register({ ...BODY, localeCode: 'ka' }, CLIENT);
+
+        expect(calls[0]).toMatchObject({
+            method: 'POST',
+            url: 'http://identity/api/v1/auth/register',
+            data: { ...BODY, localeCode: 'ka' },
+        });
+    });
+
+    it('sends the browser’s Accept-Language, so identity can choose the email’s language without a localeCode', async () => {
+        const { http, calls } = identityAnswering(201, SESSION);
+
+        await new BffIdentityClient(OPTIONS, http).register(BODY, {
+            ...CLIENT,
+            acceptLanguage: 'ru-RU,ru;q=0.9,en;q=0.8',
+        });
+
+        expect(calls[0]?.headers).toMatchObject({ 'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8' });
+    });
+
+    it('sends no Accept-Language when the browser sent none', async () => {
+        const { http, calls } = identityAnswering(201, SESSION);
+
+        await new BffIdentityClient(OPTIONS, http).register(BODY, CLIENT);
+
+        expect(calls[0]?.headers).not.toHaveProperty('accept-language');
+    });
+});
+
 describe('narrowIdentitySession', () => {
     it('keeps the principal and only the three token fields', () => {
         const session = narrowIdentitySession({ ...SESSION, tokens: { ...SESSION.tokens, extra: 'x' } });

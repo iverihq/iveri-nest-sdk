@@ -304,6 +304,27 @@ describe('BffSessionService', () => {
         });
     });
 
+    it('passes the browser’s Accept-Language on to the services behind it', async () => {
+        const cookie = await signIn();
+        const request = requestWith(cookie);
+        request.headers['accept-language'] = 'ka-GE,ka;q=0.9';
+
+        const headers = await replica(store, identity).upstreamHeaders(request);
+
+        expect(headers).toMatchObject({ 'accept-language': 'ka-GE,ka;q=0.9' });
+    });
+
+    it('drops an Accept-Language too long to be a browser’s, and an empty one', () => {
+        const service = replica(store, identity);
+        const long = requestWith();
+        long.headers['accept-language'] = 'ka,'.repeat(100);
+        const empty = requestWith();
+        empty.headers['accept-language'] = '  ';
+
+        expect(service.forwardedClient(long).acceptLanguage).toBeNull();
+        expect(service.forwardedClient(empty).acceptLanguage).toBeNull();
+    });
+
     it('reads me live and never returns a token', async () => {
         const cookie = await signIn();
         const principal = await replica(store, identity).me(requestWith(cookie), fakeResponse());

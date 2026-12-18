@@ -234,6 +234,7 @@ export const buildForwardingHeaders = (client: BffForwardedClient): Record<strin
     ...(client.address ? { [HeaderKey.X_FORWARDED_FOR]: client.address } : {}),
     ...(client.userAgent ? { [HeaderKey.USER_AGENT]: client.userAgent } : {}),
     ...(client.origin ? { origin: client.origin } : {}),
+    ...(client.acceptLanguage ? { [HeaderKey.ACCEPT_LANGUAGE]: client.acceptLanguage } : {}),
 });
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
