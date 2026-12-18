@@ -382,6 +382,10 @@ export class BffSessionService {
     /**
      * What this BFF says about the browser behind it.
      *
+     * The browser's `Accept-Language` goes along, so a service that writes an email for this
+     * request (identity's confirmation after registering, above all) can write it in the reader's
+     * language when the body names none.
+     *
      * The address is `request.ip`, so it is only the browser's when this BFF's own `trust proxy`
      * is set for whatever stands in front of it. The IPv4-mapped prefix is dropped so one browser
      * is one address to identity, whichever socket family it arrived on.
@@ -393,6 +397,7 @@ export class BffSessionService {
             address: request.ip?.replace(/^::ffff:/, '') ?? null,
             userAgent: request.headers[HeaderKey.USER_AGENT] ?? null,
             origin: typeof origin === 'string' && origin.length > 0 ? origin : null,
+            acceptLanguage: readAcceptLanguage(request.headers[HeaderKey.ACCEPT_LANGUAGE]),
             correlationId: this.correlationIdService.getCorrelationIdOrGenerate(),
         };
     }
@@ -655,3 +660,13 @@ const pendingTtlSeconds = (expiresAt: string): number => {
 /** Identity unreachable (503) or failing (502), as opposed to answering: a refusal is never an outage. */
 const isIdentityOutage = (error: unknown): error is ServiceUnavailableException | ExternalServiceException =>
     error instanceof ServiceUnavailableException || error instanceof ExternalServiceException;
+
+/** The longest `Accept-Language` passed on: a real browser sends a few dozen bytes, and a header is no place for more. */
+const ACCEPT_LANGUAGE_MAX_LENGTH = 256;
+
+/** The browser's `Accept-Language`, or null when it sent none, an empty one, or one too long to be a browser's. */
+const readAcceptLanguage = (header: string | undefined): Maybe<string> => {
+    const value = header?.trim();
+
+    return value && value.length <= ACCEPT_LANGUAGE_MAX_LENGTH ? value : null;
+};

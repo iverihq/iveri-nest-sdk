@@ -864,7 +864,7 @@ not a 401, and the cookie and the record are kept.
 ```ts
 const response = await firstValueFrom(
     this.httpService.get(`${gymApiUrl}/api/v1/me/bookings`, {
-        headers: await this.sessionService.upstreamHeaders(request), // bearer, correlation id, X-Forwarded-For, user agent
+        headers: await this.sessionService.upstreamHeaders(request), // bearer, correlation id, X-Forwarded-For, user agent, Accept-Language
         validateStatus: () => true,
     }),
 );
@@ -1013,6 +1013,12 @@ The decisions:
 - **`X-Forwarded-For` is one address, `request.ip`**, never the chain the browser sent: an
   appended client header would let a browser pick its own rate-limit bucket at identity, which
   honours it only from `TRUSTED_PROXY_CIDRS`.
+- **`Accept-Language` goes along with every call**, to identity and in `upstreamHeaders`, so an
+  email a request leads to is written in the reader's language even when the body names no
+  `localeCode`: identity takes the body's `localeCode` first and the header's first language
+  otherwise. `POST /session/register` passes the client's `localeCode` untouched; a client
+  should still send it (the page's language, which can differ from the browser's), and the
+  header covers one that does not. A header over 256 characters is dropped, not forwarded.
 - **Its own entry point** because `@nestjs/axios` and `axios` are optional peers. It also needs
   `@iveri/contracts` 0.136.0 or later (`RegisterShopperBody`).
 
