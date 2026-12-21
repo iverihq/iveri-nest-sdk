@@ -10,6 +10,13 @@ export const E2E_POSTGRES_IMAGE = 'postgres:17-alpine';
  */
 export const E2E_POSTGIS_IMAGE = 'postgis/postgis:17-3.5';
 
+/**
+ * The locale the Compose stack creates its databases with, and the strictest one there is: `lower()` and `ILIKE` fold
+ * only a-z. The images default to `en_US.utf8`, where a search that forgets `foldedSql` passes and then misses every
+ * Russian capital elsewhere.
+ */
+export const E2E_POSTGRES_INITDB_ARGS = '--encoding=UTF8 --locale=C';
+
 /** The Redis major in the Compose stack, pinned for the same reason. */
 export const E2E_REDIS_IMAGE = 'redis:7-alpine';
 
