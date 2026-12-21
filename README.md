@@ -1126,6 +1126,23 @@ Two allowances are deliberate, and both are pinned by specs:
   for both surfaces beats a stricter default that holds for only one of them — a socket that
   refused everything while the HTTP routes accepted everything would read as a bug in the socket.
 
+## `search/` — ignoring case in every script
+
+`lower()` and `ILIKE` follow the database's locale, and in one created with `C` (the Compose stack's) they fold only
+a-z: a search for "выставка" never finds "Выставка". Every search over text a person wrote goes through these instead:
+
+```ts
+query.andWhere(foldedLikeSql("m.first_name || ' ' || m.last_name", ':term'), { term: `%${escapeLike(text)}%` });
+```
+
+- `foldedLikeSql(expression, pattern)` folds both sides in SQL through ICU's root collation.
+- `foldedSql(expression)` is the folded text alone. **An index serves the search only if it is built on the same
+  expression**: `USING gin (lower((body) COLLATE "und-x-icu") gin_trgm_ops)`.
+- `escapeLike(text)` makes `%`, `_` and a backslash text rather than pattern syntax.
+- **In a `C` database a trigram index holds nothing for Cyrillic or Georgian** (`show_trgm('выставка')` is empty), so
+  the answer is right and the index does not narrow it. Create a production database with a UTF-8 locale.
+- Identifiers, emails and codes need none of this.
+
 ## `validation/` — a field that may be left out and may not be null
 
 ```ts
@@ -1159,9 +1176,12 @@ export const setup = e2eGlobalSetup({ database: 'taxi_test', migrations: MIGRATI
 Vitest reads a global-setup file's named `setup` export as readily as a default one, and the named
 form needs no lint exception in a fleet that refuses default exports.
 
-It starts one throwaway Postgres (`E2E_POSTGIS_IMAGE` for a PostGIS service), applies the
+It starts one throwaway Postgres (`E2E_POSTGIS_IMAGE` for a PostGIS service) **on the `C` locale**, so
+a search that folds case by the database's locale fails in the suite, applies the
 service's **real migrations** to it — never `synchronize`, which would build the schema the
 migrations may have drifted from — starts a Redis when asked, and stops both when the run ends.
+Each migration runs in a transaction of its own, so one building an index `CONCURRENTLY` may
+declare `transaction = false`.
 Workers read the URLs with `e2eDatabaseUrl()` / `e2eRedisUrl()`, which use Vitest's
 `provide`/`inject` and **throw** when nothing provided them: a suite booting against whatever
 `DATABASE_URL` the shell held would be running against the developer's own database.

@@ -4,7 +4,13 @@ import { DataSource } from 'typeorm';
 import type { TestProject } from 'vitest/node';
 
 import type { E2eContainersOptions } from './e2e-containers-options.interface.js';
-import { E2E_MIGRATIONS_TABLE, E2E_POSTGRES_COMMAND, E2E_POSTGRES_IMAGE, E2E_REDIS_IMAGE } from './e2e.constant.js';
+import {
+    E2E_MIGRATIONS_TABLE,
+    E2E_POSTGRES_COMMAND,
+    E2E_POSTGRES_IMAGE,
+    E2E_POSTGRES_INITDB_ARGS,
+    E2E_REDIS_IMAGE,
+} from './e2e.constant.js';
 
 declare module 'vitest' {
     export interface ProvidedContext {
@@ -50,6 +56,7 @@ export const e2eGlobalSetup =
             .withDatabase(options.database)
             .withUsername('iveri')
             .withPassword('iveri')
+            .withEnvironment({ POSTGRES_INITDB_ARGS: E2E_POSTGRES_INITDB_ARGS })
             .withCommand(E2E_POSTGRES_COMMAND)
             .start();
 
@@ -59,6 +66,9 @@ export const e2eGlobalSetup =
             url: databaseUrl,
             migrations: options.migrations,
             migrationsTableName: E2E_MIGRATIONS_TABLE,
+            // One transaction each, never one around all of them: TypeORM refuses `transaction = false` there, which
+            // `CREATE INDEX CONCURRENTLY` needs.
+            migrationsTransactionMode: 'each',
         });
 
         await dataSource.initialize();

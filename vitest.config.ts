@@ -8,8 +8,8 @@ const shared = {
 };
 
 /**
- * Two projects: `unit` runs with no Docker (`pnpm test`), `redis` starts a real Redis in
- * Testcontainers for the specs named `*.redis.spec.ts` (`pnpm test:redis`). CI runs both.
+ * Two projects: `unit` runs with no Docker (`pnpm test`), `redis` starts a real Redis or Postgres in
+ * Testcontainers for the specs named `*.redis.spec.ts` and `*.postgres.spec.ts` (`pnpm test:redis`). CI runs both.
  */
 export default defineConfig({
     test: {
@@ -19,14 +19,14 @@ export default defineConfig({
                     ...shared,
                     name: 'unit',
                     include: ['src/**/*.spec.ts'],
-                    exclude: ['src/**/*.redis.spec.ts'],
+                    exclude: ['src/**/*.{redis,postgres}.spec.ts'],
                 },
             },
             {
                 test: {
                     ...shared,
                     name: 'redis',
-                    include: ['src/**/*.redis.spec.ts'],
+                    include: ['src/**/*.{redis,postgres}.spec.ts'],
                     testTimeout: 30_000,
                     hookTimeout: 120_000,
                 },

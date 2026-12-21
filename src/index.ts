@@ -11,6 +11,7 @@ export * from './outbox/index.js';
 export * from './rate-limit/index.js';
 export * from './redis/index.js';
 export * from './repository/index.js';
+export * from './search/index.js';
 export * from './socket/index.js';
 export * from './swagger/index.js';
 export * from './validation/index.js';
