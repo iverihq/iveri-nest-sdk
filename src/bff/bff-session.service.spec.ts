@@ -120,8 +120,12 @@ class FakeIdentity {
         return this.issue();
     }
 
+    /** What `logout` does next: revoke, or fail as an identity that cannot be reached does. */
+    logoutFails: Error | null = null;
+
     async logout(refreshToken: string): Promise<void> {
         await Promise.resolve();
+        if (this.logoutFails) throw this.logoutFails;
         this.live.delete(refreshToken);
     }
 
@@ -386,6 +390,44 @@ describe('BffSessionService', () => {
         expect(store.records.size).toBe(0);
         expect(response.cookies).toEqual(['gym_web=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure']);
         await expect(identity.refresh('refresh-1')).resolves.toBe(REJECTED);
+    });
+
+    /** What a web app relies on when it says "signed out": an answer means this browser's session is gone. */
+    describe('signing out while something is down', () => {
+        it('ends the browser’s session although identity cannot be reached', async () => {
+            const cookie = await signIn();
+            const response = fakeResponse();
+            identity.logoutFails = new ServiceUnavailableException('Sign-in is unavailable right now');
+
+            await expect(replica(store, identity).signOut(requestWith(cookie), response)).resolves.toBeUndefined();
+
+            expect(store.records.size).toBe(0);
+            expect(response.cookies).toEqual(['gym_web=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure']);
+        });
+
+        it('succeeds when the session is already gone', async () => {
+            const cookie = await signIn();
+            await replica(store, identity).signOut(requestWith(cookie), fakeResponse());
+
+            await expect(
+                replica(store, identity).signOut(requestWith(cookie), fakeResponse()),
+            ).resolves.toBeUndefined();
+            await expect(replica(store, identity).signOut(requestWith(), fakeResponse())).resolves.toBeUndefined();
+        });
+
+        it('fails when the session store is down, with the cookie cleared so a second try succeeds', async () => {
+            const cookie = await signIn();
+            const response = fakeResponse();
+            store.read = () => Promise.reject(new ServiceUnavailableException('Sessions are unavailable right now'));
+
+            await expect(replica(store, identity).signOut(requestWith(cookie), response)).rejects.toBeInstanceOf(
+                ServiceUnavailableException,
+            );
+            expect(response.cookies).toEqual(['gym_web=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure']);
+
+            // The browser dropped the cookie with that answer, so its next request carries none.
+            await expect(replica(store, identity).signOut(requestWith(), fakeResponse())).resolves.toBeUndefined();
+        });
     });
 
     describe('adopting a session identity issued', () => {
