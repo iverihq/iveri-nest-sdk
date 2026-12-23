@@ -137,6 +137,26 @@ describe('GlobalExceptionFilter', () => {
         });
     });
 
+    describe('a path that holds a secret', () => {
+        const path = (value: string): string => value.replace(/(\/invitations\/)[^/]+/, '$1[code]');
+
+        it.each([
+            ['refused', new ResourceNotFoundException('Invitation not found'), 'warn' as const],
+            ['without a route', new NotFoundException('Cannot GET /api/v1/invitations/s3cret'), 'warn' as const],
+            ['failed', new Error('connection lost'), 'error' as const],
+        ])('hides it in the log of a request that is %s', (_label, exception, level) => {
+            const log = vi.spyOn(Logger.prototype, level).mockReturnValue(undefined);
+            const harness = buildHarness('/v1/invitations/s3cret', undefined, '/api/v1/invitations/s3cret?from=mail');
+
+            new GlobalExceptionFilter({ path }).catch(exception, harness.host);
+
+            expect(log).toHaveBeenCalledOnce();
+            expect(log.mock.calls[0][0]).toMatchObject({ path: '/v1/invitations/[code]' });
+            expect(JSON.stringify(log.mock.calls)).not.toContain('s3cret');
+            log.mockRestore();
+        });
+    });
+
     describe('Postgres driver errors', () => {
         it('maps a unique violation to a 409 rather than a 500', () => {
             const filter = new GlobalExceptionFilter();

@@ -75,6 +75,12 @@ export interface GlobalExceptionFilterOptions {
      * behaves exactly as it did before, logging and nothing else.
      */
     reporter?: ErrorReporter;
+
+    /**
+     * Rewrites the path in the filter's own log line, for a service whose path holds a secret such as the token of a
+     * link. Pass the function `requestLogLine` gets, or a refused request logs what the request line hides.
+     */
+    path?: (path: string) => string;
 }
 
 /** The normalized form every branch below produces before it is rendered. */
@@ -103,10 +109,12 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     private readonly logger = new Logger(GlobalExceptionFilter.name);
     private readonly exposeInternalErrors: boolean;
     private readonly reporter: Maybe<ErrorReporter>;
+    private readonly hidePath: (path: string) => string;
 
     constructor(options: GlobalExceptionFilterOptions = {}) {
         this.exposeInternalErrors = options.exposeInternalErrors ?? false;
         this.reporter = options.reporter;
+        this.hidePath = options.path ?? ((path): string => path);
     }
 
     catch(exception: unknown, host: ArgumentsHost): void {
@@ -324,18 +332,23 @@ export class GlobalExceptionFilter implements ExceptionFilter {
             code: normalized.code,
             status: normalized.status,
             method: request.method,
-            path: request.path,
+            path: this.hidePath(request.path),
+            message: this.readLogMessage(normalized, request),
         };
 
         if (normalized.status >= HttpStatus.INTERNAL_SERVER_ERROR) {
-            this.logger.error(
-                { ...context, message: normalized.message },
-                exception instanceof Error ? exception.stack : String(exception),
-            );
+            this.logger.error(context, exception instanceof Error ? exception.stack : String(exception));
 
             return;
         }
 
-        this.logger.warn({ ...context, message: normalized.message });
+        this.logger.warn(context);
+    }
+
+    /** The message as the log may hold it: a missing route's names the path, which is hidden the same way. */
+    private readLogMessage(normalized: NormalizedError, request: Request): string {
+        const [path] = ((request.originalUrl as Maybe<string>) ?? '').split('?');
+
+        return path ? normalized.message.replaceAll(path, () => this.hidePath(path)) : normalized.message;
     }
 }
