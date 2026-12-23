@@ -618,6 +618,23 @@ inconsistent and is not: a Prometheus label is a stored time series and an unaut
 exposure, a Sentry tag is neither, and "which customer hit this" is the first question anyone
 asks about an error.
 
+### Request lines
+
+nestjs-pino writes a request's whole address and its parsed query by default, so a search for a phone number would sit in
+the log. Every service gives pino-http this serializer:
+
+```ts
+pinoHttp: {
+    serializers: {
+        req: requestLogLine();
+    }
+}
+```
+
+It leaves out the query, the matched parameters and the `referer`. A service whose **path** holds a secret, such as the token
+of a link, also passes `path`: `requestLogLine({ path: hideLinkToken })`. Headers with a credential stay in the service's own
+`redact` list.
+
 ---
 
 ## `@iveri/nest-sdk/storage` — one service's object bucket
