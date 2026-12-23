@@ -114,7 +114,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         const request = http.getRequest<Request>();
         const response = http.getResponse<Response>();
 
-        const normalized = this.normalize(exception);
+        const normalized = this.withoutQuery(this.normalize(exception), request);
         const correlationId = this.resolveCorrelationId(request, response);
 
         this.log(exception, normalized, request, correlationId);
@@ -133,6 +133,19 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         };
 
         response.status(normalized.status).json(body);
+    }
+
+    /**
+     * Nest's own 404 for a route that does not exist quotes the whole address, so whatever somebody searched for
+     * would reach the log through the message although `requestLogLine` keeps it out of the request line.
+     */
+    private withoutQuery(normalized: NormalizedError, request: Request): NormalizedError {
+        const address = (request.originalUrl as Maybe<string>) ?? '';
+        const [path] = address.split('?');
+
+        return path === address
+            ? normalized
+            : { ...normalized, message: normalized.message.replaceAll(address, () => path) };
     }
 
     private normalize(exception: unknown): NormalizedError {
