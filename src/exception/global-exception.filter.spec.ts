@@ -140,6 +140,21 @@ describe('GlobalExceptionFilter', () => {
     describe('a path that holds a secret', () => {
         const path = (value: string): string => value.replace(/(\/invitations\/)[^/]+/, '$1[code]');
 
+        it('hides it where no route matched, though the framework leaves the prefix out of `path` there', () => {
+            const rule = (value: string): string => value.replace(/^(\/api\/v1\/invitations\/)[^/]+/, '$1[code]');
+            const log = vi.spyOn(Logger.prototype, 'warn').mockReturnValue(undefined);
+            const harness = buildHarness('/v1/invitations/s3cret/x', undefined, '/api/v1/invitations/s3cret/x?a=1');
+
+            new GlobalExceptionFilter({ path: rule }).catch(
+                new NotFoundException('Cannot GET /api/v1/invitations/s3cret/x'),
+                harness.host,
+            );
+
+            expect(log.mock.calls[0][0]).toMatchObject({ path: '/api/v1/invitations/[code]/x' });
+            expect(JSON.stringify(log.mock.calls)).not.toContain('s3cret');
+            log.mockRestore();
+        });
+
         it.each([
             ['refused', new ResourceNotFoundException('Invitation not found'), 'warn' as const],
             ['without a route', new NotFoundException('Cannot GET /api/v1/invitations/s3cret'), 'warn' as const],
@@ -151,7 +166,7 @@ describe('GlobalExceptionFilter', () => {
             new GlobalExceptionFilter({ path }).catch(exception, harness.host);
 
             expect(log).toHaveBeenCalledOnce();
-            expect(log.mock.calls[0][0]).toMatchObject({ path: '/v1/invitations/[code]' });
+            expect(log.mock.calls[0][0]).toMatchObject({ path: '/api/v1/invitations/[code]' });
             expect(JSON.stringify(log.mock.calls)).not.toContain('s3cret');
             log.mockRestore();
         });
