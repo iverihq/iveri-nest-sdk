@@ -25,13 +25,14 @@ interface Harness {
 const buildHarness = (
     path = '/tenant/list',
     headers: Record<string, string> = { [HeaderKey.CORRELATION_ID]: CORRELATION_ID },
+    originalUrl = path,
 ): Harness => {
     const json = vi.fn();
     const status = vi.fn().mockReturnValue({ json });
     const setHeader = vi.fn();
     const host = {
         switchToHttp: () => ({
-            getRequest: () => ({ path, method: 'GET', headers }),
+            getRequest: () => ({ path, originalUrl, method: 'GET', headers }),
             getResponse: () => ({ status, setHeader, headersSent: false }),
         }),
     } as unknown as ArgumentsHost;
@@ -118,6 +119,21 @@ describe('GlobalExceptionFilter', () => {
 
             expect(harness.body().error.code).toBe(ErrorCode.RESOURCE_NOT_FOUND);
             expect(harness.body().error.message).toBe('Route not found');
+        });
+    });
+
+    describe('a route that does not exist', () => {
+        it('names the address without what somebody searched for, in the answer and in the log', () => {
+            const warn = vi.spyOn(Logger.prototype, 'warn').mockReturnValue(undefined);
+            const address = '/api/v1/people?search=Nino&page=2';
+            const harness = buildHarness('/v1/people', undefined, address);
+
+            new GlobalExceptionFilter().catch(new NotFoundException(`Cannot GET ${address}`), harness.host);
+
+            expect(harness.body().error.message).toBe('Cannot GET /api/v1/people');
+            expect(warn).toHaveBeenCalledOnce();
+            expect(JSON.stringify(warn.mock.calls)).not.toContain('Nino');
+            warn.mockRestore();
         });
     });
 
