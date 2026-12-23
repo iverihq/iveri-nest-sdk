@@ -632,8 +632,9 @@ pinoHttp: {
 ```
 
 It leaves out the query, the matched parameters and the `referer`. A service whose **path** holds a secret, such as the token
-of a link, also passes `path`: `requestLogLine({ path: hideLinkToken })`. Headers with a credential stay in the service's own
-`redact` list.
+of a link, also passes `path`: `requestLogLine({ path: hideLinkToken })`, and gives the exception filter the same function,
+`new GlobalExceptionFilter({ path: hideLinkToken })`: a refused request has a second line, written by the filter. Headers with
+a credential stay in the service's own `redact` list.
 
 ---
 
