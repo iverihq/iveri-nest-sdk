@@ -332,7 +332,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
             code: normalized.code,
             status: normalized.status,
             method: request.method,
-            path: this.hidePath(request.path),
+            path: this.hidePath(this.wholePath(request)),
             message: this.readLogMessage(normalized, request),
         };
 
@@ -347,8 +347,15 @@ export class GlobalExceptionFilter implements ExceptionFilter {
 
     /** The message as the log may hold it: a missing route's names the path, which is hidden the same way. */
     private readLogMessage(normalized: NormalizedError, request: Request): string {
-        const [path] = ((request.originalUrl as Maybe<string>) ?? '').split('?');
+        const path = this.wholePath(request);
 
         return path ? normalized.message.replaceAll(path, () => this.hidePath(path)) : normalized.message;
+    }
+
+    /** The address as it was asked for. `request.path` lacks the global prefix where no route matched, so a rule written for the whole one would miss it. */
+    private wholePath(request: Request): string {
+        const [path] = ((request.originalUrl as Maybe<string>) ?? '').split('?');
+
+        return path || request.path;
     }
 }
