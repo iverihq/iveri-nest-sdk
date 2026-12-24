@@ -38,6 +38,7 @@ import {
 } from './bff-identity.client.js';
 import type { BffPendingSignInRecord, BffSignInAnswer } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
+import { refreshLockTtlMs } from './bff-session-options.util.js';
 import type { BffSessionRecord } from './bff-session-record.interface.js';
 import { BffSessionStore } from './bff-session-store.service.js';
 import {
@@ -595,7 +596,9 @@ export class BffSessionService implements BeforeApplicationShutdown {
         sessionId: string,
         staleAccessToken: string,
     ): Promise<BffSessionRecord> {
-        const deadline = Date.now() + this.options.refresh.waitMs;
+        // Requests join this attempt at any moment and each counts its own wait, so it must not end
+        // on the first one's. The lock it watches is gone by then, whatever became of its holder.
+        const deadline = Date.now() + refreshLockTtlMs(this.options);
 
         for (;;) {
             const lock = await this.store.tryLockRefresh(sessionId);

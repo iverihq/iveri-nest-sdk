@@ -141,8 +141,8 @@ class MemoryStore {
 
 const SESSION_ID = 's'.repeat(43);
 const IDENTITY_TIMEOUT_MS = 50;
-const WAIT_MS = 100;
-const RENEWAL_TIMEOUT_MS = 600;
+const WAIT_MS = 300;
+const RENEWAL_TIMEOUT_MS = 1_500;
 
 describe('renewing a session while identity is slow', () => {
     let identity: IdentityServer;
@@ -230,6 +230,19 @@ describe('renewing a session while identity is slow', () => {
         await expect(first.getAccessToken(browserRequest())).resolves.toBe('access-2');
         expect(identity.refreshCalls).toBe(1);
         expect(identity.replays).toBe(0);
+    });
+
+    it('gives a request on another replica its whole wait, however long earlier ones have waited', async () => {
+        identity.answerDelayMs = WAIT_MS * 1.3;
+        const holder = replica().getAccessToken(browserRequest());
+        const second = replica();
+        const earlier = second.getAccessToken(browserRequest());
+        const both = Promise.allSettled([holder, earlier]);
+        await sleep(WAIT_MS * 0.9);
+
+        await expect(second.getAccessToken(browserRequest())).resolves.toBe('access-2');
+        expect((await both).map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+        expect(identity.refreshCalls).toBe(1);
     });
 
     it('answers 503 within the wait when no answer ever comes, and keeps the session', async () => {
