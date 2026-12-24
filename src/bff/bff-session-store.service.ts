@@ -9,6 +9,7 @@ import { RedisService } from '../redis/redis.service.js';
 
 import type { BffPendingSignInRecord } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
+import { refreshLockTtlMs } from './bff-session-options.util.js';
 import type { BffSessionRecord } from './bff-session-record.interface.js';
 import { BFF_RELEASE_LOCK_SCRIPT, BFF_SESSION_MODULE_OPTIONS } from './bff.constant.js';
 
@@ -163,7 +164,7 @@ export class BffSessionStore implements OnModuleInit {
     async tryLockRefresh(sessionId: string): Promise<Maybe<BffRefreshLock>> {
         const lock = { key: `${this.keyOf(sessionId)}:refresh-lock`, token: randomUUID() };
         const result = await this.run((client) =>
-            client.set(lock.key, lock.token, 'PX', this.options.refresh.lockTtlMs, 'NX'),
+            client.set(lock.key, lock.token, 'PX', refreshLockTtlMs(this.options), 'NX'),
         );
 
         return result === 'OK' ? lock : null;

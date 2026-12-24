@@ -1,4 +1,17 @@
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
+import {
+    BFF_DEFAULT_REFRESH_IDENTITY_TIMEOUT_MS,
+    BFF_MAX_REFRESH_IDENTITY_TIMEOUT_MS,
+    BFF_REFRESH_LOCK_MARGIN_MS,
+} from './bff.constant.js';
+
+/** How long identity may take to answer a refresh; never less than any other call to it. */
+export const refreshIdentityTimeoutMs = (options: BffSessionModuleOptions): number =>
+    options.refresh.identityTimeoutMs ?? Math.max(options.identityTimeoutMs, BFF_DEFAULT_REFRESH_IDENTITY_TIMEOUT_MS);
+
+/** How long the refresh lock lives: always past the refresh it guards, whatever `lockTtlMs` says. */
+export const refreshLockTtlMs = (options: BffSessionModuleOptions): number =>
+    Math.max(options.refresh.lockTtlMs, refreshIdentityTimeoutMs(options) + BFF_REFRESH_LOCK_MARGIN_MS);
 
 /**
  * Refuses options that would make the session module quietly unsafe or quietly broken.
@@ -43,6 +56,16 @@ export const assertBffSessionOptions = (options: BffSessionModuleOptions): BffSe
         // See BffRefreshOptions.lockTtlMs: a lock that expires mid-refresh lets a second replica
         // replay the refresh token, and identity then revokes every token the person holds.
         problems.push('refresh.lockTtlMs must exceed identityTimeoutMs');
+    }
+
+    if (options.refresh.identityTimeoutMs !== undefined) {
+        if (options.refresh.identityTimeoutMs < options.identityTimeoutMs) {
+            problems.push('refresh.identityTimeoutMs must not be below identityTimeoutMs');
+        }
+
+        if (options.refresh.identityTimeoutMs > BFF_MAX_REFRESH_IDENTITY_TIMEOUT_MS) {
+            problems.push(`refresh.identityTimeoutMs must be at most ${BFF_MAX_REFRESH_IDENTITY_TIMEOUT_MS}`);
+        }
     }
 
     if (options.refresh.waitMs <= 0) {

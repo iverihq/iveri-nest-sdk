@@ -65,6 +65,7 @@ class FakeIdentity {
     invitationCalls = 0;
     refreshCalls = 0;
     replays = 0;
+    refreshDelayMs = 100;
     private generation = 0;
     private readonly live = new Set<string>();
 
@@ -140,7 +141,7 @@ class FakeIdentity {
 
     async refresh(refreshToken: string): Promise<AuthTokens | typeof REJECTED> {
         this.refreshCalls += 1;
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, this.refreshDelayMs));
 
         if (!this.live.delete(refreshToken)) {
             this.replays += 1;
@@ -631,6 +632,25 @@ describe('BffSessionModule against a real Redis', () => {
             expect(new Set(tokens)).toEqual(new Set(['access-2']));
         });
 
+        it('keeps one refresh across two replicas when identity is slower than the configured lock', async () => {
+            const cookie = await signIn();
+            const store = first.get(BffSessionStore);
+            const sessionId = cookie.split('=')[1] ?? '';
+            const record = await store.read(sessionId);
+            await store.replace(sessionId, { ...record!, accessTokenExpiresAt: Date.now() - 1 });
+            // Past the 2.5 s a browser waits and the 3 s lock the options name.
+            identity.refreshDelayMs = 4_000;
+
+            const me = async (app: INestApplication): Promise<number> =>
+                (await fetch(`${await baseUrl(app)}/session/me`, { headers: { cookie } })).status;
+
+            await expect(Promise.all([me(first), me(second)])).resolves.toEqual([503, 503]);
+            await expect(Promise.all([me(first), me(second)])).resolves.toEqual([200, 200]);
+
+            expect(identity.refreshCalls).toBe(1);
+            expect(identity.replays).toBe(0);
+        });
+
         it('keeps the session’s remaining lifetime across a refresh, and cannot bring back a removed one', async () => {
             const cookie = await signIn();
             const store = first.get(BffSessionStore);
@@ -658,7 +678,9 @@ describe('BffSessionModule against a real Redis', () => {
             const client = first.get(RedisService).getClient()!;
             const ttl = await client.pttl(lock!.key);
             expect(ttl).toBeGreaterThan(0);
-            expect(ttl).toBeLessThanOrEqual(3_000);
+            // Past the 30 s identity is given, not the 3 s this BFF configured.
+            expect(ttl).toBeGreaterThan(30_000);
+            expect(ttl).toBeLessThanOrEqual(35_000);
 
             await store.releaseRefreshLock({ key: lock!.key, token: 'someone-else' });
             await expect(store.tryLockRefresh(sessionId)).resolves.toBeNull();
