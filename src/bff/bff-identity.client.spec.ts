@@ -10,7 +10,11 @@ import { BffIdentityClient, narrowIdentitySession } from './bff-identity.client.
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
 import { UpstreamRefusalException } from './upstream-refusal.exception.js';
 
-const OPTIONS = { identityApiUrl: 'http://identity/', identityTimeoutMs: 1_000 } as BffSessionModuleOptions;
+const OPTIONS = {
+    identityApiUrl: 'http://identity/',
+    identityTimeoutMs: 1_000,
+    refresh: { lockTtlMs: 2_000, waitMs: 1_500 },
+} as BffSessionModuleOptions;
 
 const CLIENT = { address: '10.1.2.3', userAgent: 'vitest', origin: 'http://localhost:5196', correlationId: 'corr-1' };
 

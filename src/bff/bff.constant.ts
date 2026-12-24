@@ -27,6 +27,18 @@ export const BFF_SESSION_ID_BYTES = 32;
 /** Default seconds before an access token's expiry at which it is replaced. */
 export const BFF_DEFAULT_REFRESH_SKEW_SECONDS = 30;
 
+/**
+ * Default time identity is given to answer a refresh. Far above any answer seen (5.5 s on a busy
+ * machine), because giving up on one is what costs the person every session they have.
+ */
+export const BFF_DEFAULT_REFRESH_IDENTITY_TIMEOUT_MS = 30_000;
+
+/** The longest a refresh may be given: a session with no answer cannot be renewed until then. */
+export const BFF_MAX_REFRESH_IDENTITY_TIMEOUT_MS = 60_000;
+
+/** How much longer than the refresh itself its lock lives, for reading and writing the record. */
+export const BFF_REFRESH_LOCK_MARGIN_MS = 5_000;
+
 /** How often a request waiting on another replica's refresh looks at the record again. */
 export const BFF_REFRESH_POLL_INTERVAL_MS = 50;
 

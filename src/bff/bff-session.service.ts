@@ -10,7 +10,7 @@ import type {
     Principal,
     RegisterShopperBody,
 } from '@iveri/contracts/identity';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { type BeforeApplicationShutdown, Inject, Injectable, Logger } from '@nestjs/common';
 import type { Request, Response } from 'express';
 
 import { HeaderKey } from '../constant/header-key.constant.js';
@@ -82,13 +82,19 @@ export type BffRequest = Request & { [BFF_SESSION_REQUEST_PROPERTY]?: BffLoadedS
  *   while this request waited, and sending the refresh token it read before waiting would be
  *   exactly the replay the lock exists to prevent.
  *
- * What this cannot prevent: identity rotating the pair and the answer being lost on the way back
- * (a timeout after identity committed). The stored refresh token is then spent, the next attempt
- * is a replay, and the person signs in again. The lock's TTL exceeds the identity timeout so the
- * lock itself never causes that.
+ * ## A refresh outlives the request that asked for it
+ *
+ * Identity commits the rotation and then answers, so a BFF that stops listening keeps a spent
+ * token, and its next attempt is a replay. A request therefore waits `refresh.waitMs` and answers
+ * 503, while the refresh carries on for up to `refresh.identityTimeoutMs` and stores what it gets.
+ * Requests arriving meanwhile join it or wait on its lock, which outlives it.
+ *
+ * What this cannot prevent: a rotation whose answer never arrives at all, or arrives when it can no
+ * longer be stored (identity, this process or Redis dying in between). The stored refresh token is
+ * then spent, and the next attempt is the replay identity ends every session for.
  */
 @Injectable()
-export class BffSessionService {
+export class BffSessionService implements BeforeApplicationShutdown {
     private readonly logger = new Logger(BffSessionService.name);
 
     /** Refreshes in flight in this process, by session id. */
@@ -100,6 +106,11 @@ export class BffSessionService {
         private readonly identity: BffIdentityClient,
         private readonly correlationIdService: CorrelationIdService,
     ) {}
+
+    /** Lets refreshes in flight land while Redis is still connected; their requests may be long answered. */
+    async beforeApplicationShutdown(): Promise<void> {
+        await Promise.allSettled(this.refreshing.values());
+    }
 
     /**
      * Signs in at identity, keeps the tokens, and sets the session cookie. Answers the principal,
@@ -200,7 +211,7 @@ export class BffSessionService {
      * still fresh, the principal the session kept is answered instead: the product APIs verify
      * that token without identity, so the page works, and the principal is as current as the
      * token's own claims. Only when the token needs a refresh, which identity alone can give, is
-     * an outage a 503 (`details.reason` `identity`), which a client says as "sign-in cannot be
+     * an outage a 503 (`details.reason` `identity` or `session-refresh`), which a client says as "sign-in cannot be
      * reached", never as the sign-in page.
      */
     async me(request: Request, response: Response): Promise<Principal> {
@@ -236,14 +247,40 @@ export class BffSessionService {
             }
         }
 
-        const latest = await this.requireSession(request);
-        const record = { ...latest.record, principal };
-
-        if (await this.store.replace(latest.sessionId, record)) {
-            this.remember(request, { sessionId: latest.sessionId, record });
-        }
+        await this.keepPrincipal(request, principal);
 
         return principal;
+    }
+
+    /**
+     * Stores who identity says the person is, **under the refresh lock and onto the record as it is
+     * now**. The one this request loaded may be older than a refresh that landed meanwhile, and
+     * writing it back would restore the spent refresh token. A refresh holding the lock wins: the
+     * principal is only a copy, and the next `me` stores it.
+     */
+    private async keepPrincipal(request: Request, principal: Principal): Promise<void> {
+        const { sessionId, record: loaded } = await this.requireSession(request);
+
+        if (JSON.stringify(loaded.principal) === JSON.stringify(principal)) {
+            return;
+        }
+
+        const lock = await this.store.tryLockRefresh(sessionId);
+
+        if (!lock) {
+            return;
+        }
+
+        try {
+            const current = await this.store.read(sessionId);
+            const record = current && { ...current, principal };
+
+            if (record && (await this.store.replace(sessionId, record))) {
+                this.remember(request, { sessionId, record });
+            }
+        } finally {
+            await this.store.releaseRefreshLock(lock);
+        }
     }
 
     /**
@@ -511,7 +548,8 @@ export class BffSessionService {
 
     /**
      * Replaces the session's tokens, unless somebody already replaced `staleAccessToken`.
-     * Concurrent callers in this process share one attempt.
+     * Concurrent callers in this process share one attempt, and each waits for it no longer than
+     * `refresh.waitMs`; the attempt itself is never abandoned.
      */
     private async refresh(request: Request, sessionId: string, staleAccessToken: string): Promise<BffSessionRecord> {
         let attempt = this.refreshing.get(sessionId);
@@ -523,11 +561,33 @@ export class BffSessionService {
             this.refreshing.set(sessionId, attempt);
         }
 
-        const record = await attempt;
+        const record = await this.withinWait(attempt);
 
         this.remember(request, { sessionId, record });
 
         return record;
+    }
+
+    private async withinWait(attempt: Promise<BffSessionRecord>): Promise<BffSessionRecord> {
+        const waiting = new AbortController();
+
+        try {
+            return await Promise.race([attempt, this.refuseAfterWait(waiting.signal)]);
+        } finally {
+            waiting.abort();
+        }
+    }
+
+    private async refuseAfterWait(signal: AbortSignal): Promise<never> {
+        await sleep(this.options.refresh.waitMs, undefined, { signal });
+
+        throw this.refreshTooSlow();
+    }
+
+    private refreshTooSlow(): ServiceUnavailableException {
+        return new ServiceUnavailableException('The session could not be refreshed in time', {
+            reason: 'session-refresh',
+        });
     }
 
     private async refreshAcrossReplicas(
@@ -557,9 +617,7 @@ export class BffSessionService {
             }
 
             if (Date.now() >= deadline) {
-                throw new ServiceUnavailableException('The session could not be refreshed in time', {
-                    reason: 'session-refresh',
-                });
+                throw this.refreshTooSlow();
             }
 
             await sleep(BFF_REFRESH_POLL_INTERVAL_MS);
@@ -583,7 +641,9 @@ export class BffSessionService {
             return current;
         }
 
-        const tokens = await this.identity.refresh(current.refreshToken, this.forwardedClient(request));
+        // Read now: the request may be answered, and its socket gone, before identity is.
+        const client = this.forwardedClient(request);
+        const tokens = await this.identity.refresh(current.refreshToken, client);
 
         if (tokens === ENROLLMENT_REQUIRED) {
             // The workspace has required two-factor since this person signed in with a password
@@ -617,7 +677,7 @@ export class BffSessionService {
         if (!(await this.store.replace(sessionId, record))) {
             // Signed out while the refresh was in flight. The new pair is revoked rather than
             // left alive with nobody holding it.
-            await this.identity.logout(tokens.refreshToken, this.forwardedClient(request)).catch(() => undefined);
+            await this.identity.logout(tokens.refreshToken, client).catch(() => undefined);
 
             throw new UnauthenticatedException('The session has ended');
         }

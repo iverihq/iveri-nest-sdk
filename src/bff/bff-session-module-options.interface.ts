@@ -28,14 +28,28 @@ export interface BffRefreshOptions {
     skewSeconds?: number;
 
     /**
-     * How long the per-session refresh lock lives. **Must exceed `identityTimeoutMs`**, and the
-     * module refuses to start otherwise: a lock that expires while its holder's refresh is still
-     * in flight lets a second replica send the same refresh token, and identity revokes the whole
-     * chain on that replay, signing the person out everywhere.
+     * How long identity may take to answer a refresh. Default 30 000, at most 60 000, and never
+     * below the module's `identityTimeoutMs`.
+     *
+     * Long on purpose, and **not what a browser waits**: that is `waitMs`. Identity commits the
+     * rotation before it answers, so giving up on the answer leaves a spent token in the record.
+     */
+    identityTimeoutMs?: number;
+
+    /**
+     * The least the per-session refresh lock lives. **Must exceed the module's
+     * `identityTimeoutMs`**, and the module refuses to start otherwise. The lock is held longer
+     * than this whenever the refresh may take longer (see {@link refreshLockTtlMs}): one that
+     * expires while its holder's refresh is still in flight lets a second replica send the same
+     * refresh token, and identity revokes the whole chain on that replay, signing the person out
+     * everywhere.
      */
     lockTtlMs: number;
 
-    /** How long a request waits for another request's refresh before answering 503. */
+    /**
+     * How long a request waits for a refresh, its own or another request's, before answering 503.
+     * The refresh carries on without it. Keep it below the idle timeout of the proxy in front.
+     */
     waitMs: number;
 }
 

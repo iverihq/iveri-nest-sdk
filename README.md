@@ -826,7 +826,7 @@ imports: [
                 name: configService.get('BFF_SESSION_COOKIE_NAME', { infer: true }), // __Host-gym_web in production
                 secure: configService.get('BFF_SESSION_COOKIE_SECURE', { infer: true }), // false only on local http
             },
-            refresh: { lockTtlMs: 10_000, waitMs: 8_000 }, // lockTtlMs > identityTimeoutMs, enforced
+            refresh: { lockTtlMs: 10_000, waitMs: 8_000 }, // a browser waits waitMs; the refresh itself gets 30 s
             allowedOrigins: toEnvList(configService.get('CORS_ORIGINS', { infer: true })), // never empty, enforced
         }),
     }),
@@ -869,7 +869,7 @@ sign-in form maps `details.reason` (`IdentityRefusal`: `credentials-incorrect`, 
 | 503    | `identity`        | identity did not answer within `identityTimeoutMs`, or not at all |
 | 502    | `identity`        | identity answered a 5xx, or a body that is not a session          |
 | 503    | `session-store`   | Redis cannot say whether the session exists                       |
-| 503    | `session-refresh` | another request's refresh of this session did not finish in time  |
+| 503    | `session-refresh` | the refresh of this session did not finish within `waitMs`        |
 
 **`GET /session/me` survives identity being down while the access token is fresh**: it answers the
 principal the session kept (the product APIs verify the token without identity, so the page works),
@@ -1020,9 +1020,18 @@ The decisions:
   two concurrent refreshes must never both send it. Concurrent requests in one process share a
   promise; across replicas a `SET NX PX` lock with a random token (released by a compare-and-delete
   script, only by its holder) lets one refresh while the others re-read the record. The record is
-  **read again after the lock is taken**. The lock outlives the identity timeout, enforced at boot.
+  **read again after the lock is taken**. The lock outlives the refresh, whatever `lockTtlMs` says.
   `bff-session.redis.spec.ts` sends four concurrent requests through two replicas with an expired
   token and sees one refresh; it fails with the lock disabled.
+- **A refresh outlives the request that asked for it** (2026-12-24). Identity commits the rotation and
+  then answers, so giving up on a slow answer left a spent token in the record, and the next attempt
+  signed the person out on every device. A request waits `refresh.waitMs` and answers 503
+  `session-refresh`; the refresh carries on for `refresh.identityTimeoutMs` (30 s unless set, at most
+  60 s) and stores the pair. A BFF needs only the new version, no new option.
+  `GET /session/me` stores the principal under the same lock, onto the record as it then is, so it cannot
+  put a spent token back. **Still open**: an answer
+  that never arrives, or a pair Redis cannot store, leaves the spent token as before; closing that
+  needs identity to repeat an answer, which is a change to its reuse rule.
 - **CSRF is an origin allowlist plus a required header** (`X-Iveri-Csrf: 1`) on every unsafe
   method, sign-in included (login CSRF). `Origin`, else the `Referer`'s origin; neither is a
   refusal. The header forces a CORS preflight that a foreign origin fails and that a form cannot

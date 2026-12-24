@@ -23,6 +23,7 @@ import { ServiceUnavailableException } from '../exception/service-unavailable.ex
 import type { BffForwardedClient } from './bff-forwarded-client.interface.js';
 import type { BffRelayedAnswer } from './bff-pending-sign-in.interface.js';
 import type { BffSessionModuleOptions } from './bff-session-module-options.interface.js';
+import { refreshIdentityTimeoutMs } from './bff-session-options.util.js';
 import { BFF_SESSION_MODULE_OPTIONS } from './bff.constant.js';
 import { UpstreamRefusalException } from './upstream-refusal.exception.js';
 
@@ -139,12 +140,18 @@ export class BffIdentityClient {
      * Rotates the pair. A 401 is {@link REJECTED}: the refresh token was spent, revoked or expired,
      * and the session cannot be saved. Anything else that is not a success is an outage, and the
      * session is kept for the next attempt.
+     *
+     * Given far longer than any other call: identity commits the rotation before it answers, so
+     * an answer nobody waited for leaves the session holding a spent token.
      */
     async refresh(
         refreshToken: string,
         client: BffForwardedClient,
     ): Promise<AuthTokens | typeof REJECTED | typeof ENROLLMENT_REQUIRED> {
-        const response = await this.send('POST', '/api/v1/auth/refresh', client, { data: { refreshToken } });
+        const response = await this.send('POST', '/api/v1/auth/refresh', client, {
+            data: { refreshToken },
+            timeoutMs: refreshIdentityTimeoutMs(this.options),
+        });
 
         if (response.status === 401) {
             return refusalReason(response.data) === TWO_FACTOR_ENROLLMENT_REQUIRED_REASON
@@ -177,7 +184,7 @@ export class BffIdentityClient {
         method: Method,
         path: string,
         client: BffForwardedClient,
-        request: { data?: unknown; accessToken?: string },
+        request: { data?: unknown; accessToken?: string; timeoutMs?: number },
     ): Promise<AxiosResponse<unknown>> {
         try {
             return await firstValueFrom(
@@ -190,7 +197,7 @@ export class BffIdentityClient {
                         ...(request.data === undefined ? {} : { 'content-type': 'application/json' }),
                     },
                     data: request.data,
-                    timeout: this.options.identityTimeoutMs,
+                    timeout: request.timeoutMs ?? this.options.identityTimeoutMs,
                     validateStatus: () => true,
                 }),
             );
