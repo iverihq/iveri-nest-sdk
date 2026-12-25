@@ -1,7 +1,9 @@
 import { type DynamicModule, Module, type ModuleMetadata, type Provider, type Type } from '@nestjs/common';
 
 import { READINESS_CHECKS, STARTUP_CHECKS, type HealthCheck } from './health-check.interface.js';
+import { DEFAULT_SERVER_STOP_LIMIT_MS, SERVER_STOP_LIMIT_MS } from './health.constant.js';
 import { HealthController } from './health.controller.js';
+import { ServerStopService } from './server-stop.service.js';
 
 export interface HealthModuleOptions {
     /**
@@ -30,10 +32,19 @@ export interface HealthModuleOptions {
 
     /** Modules exporting anything the checks inject. */
     imports?: ModuleMetadata['imports'];
+
+    /**
+     * How long open requests may take once the server was told to stop. Default 8 seconds.
+     *
+     * Raise it for a service whose answers take longer, together with the time its platform waits
+     * before it kills the process, which has to stay above this.
+     */
+    stopLimitMs?: number;
 }
 
 /**
- * Registers `GET /health/live`, `GET /health/ready` and `GET /health/startup`.
+ * Registers `GET /health/live`, `GET /health/ready` and `GET /health/startup`, and lets the server
+ * end cleanly when it is told to stop ({@link ServerStopService}).
  *
  * `forRoot()` with no options gives all three, with readiness and startup reporting no checks
  * — the right shape for a service with no dependency it cannot serve without.
@@ -62,6 +73,8 @@ export class HealthModule {
                 ...new Set([...readinessChecks, ...startupChecks]),
                 HealthModule.collect(READINESS_CHECKS, readinessChecks),
                 HealthModule.collect(STARTUP_CHECKS, startupChecks),
+                { provide: SERVER_STOP_LIMIT_MS, useValue: options.stopLimitMs ?? DEFAULT_SERVER_STOP_LIMIT_MS },
+                ServerStopService,
             ],
         };
     }

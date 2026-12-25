@@ -16,6 +16,7 @@ import { ReadinessResponseDto } from './dto/readiness-response.dto.js';
 import { StartupResponseDto } from './dto/startup-response.dto.js';
 import { READINESS_CHECKS, STARTUP_CHECKS, type HealthCheck } from './health-check.interface.js';
 import { HEALTH_ROUTE_PATH } from './health.constant.js';
+import { ServerStopService } from './server-stop.service.js';
 
 /** Per-dependency outcome reported by the readiness and startup probes. */
 interface HealthCheckResult {
@@ -79,6 +80,7 @@ export class HealthController {
     constructor(
         @Inject(READINESS_CHECKS) private readonly readinessChecks: HealthCheck[],
         @Inject(STARTUP_CHECKS) private readonly startupChecks: HealthCheck[],
+        private readonly serverStop: ServerStopService,
     ) {}
 
     @Get('live')
@@ -96,7 +98,7 @@ export class HealthController {
     @ApiOperation({
         summary: 'Readiness probe',
         description:
-            'Returns 200 when every registered readiness check is up. A failed check returns 503 so the instance leaves rotation.',
+            'Returns 200 when every registered readiness check is up. A failed check, or a server that is stopping, returns 503 so the instance leaves rotation.',
     })
     @ApiOkResponse({ description: 'Ready to serve traffic.', type: ReadinessResponseDto })
     @ApiServiceUnavailableResponse({
@@ -104,7 +106,10 @@ export class HealthController {
         type: ReadinessResponseDto,
     })
     async ready(): Promise<ReadinessResponse> {
-        const checks = await this.run(this.readinessChecks);
+        // A server that is stopping answers what it has and wants nothing new, whatever its dependencies say.
+        const checks: HealthCheckResult[] = this.serverStop.isStopping()
+            ? [{ name: 'server', status: 'down', error: 'stopping' }]
+            : await this.run(this.readinessChecks);
         const response: ReadinessResponse = {
             status: HealthController.allUp(checks) ? 'ready' : 'not_ready',
             checks,

@@ -7,9 +7,10 @@ import { IS_PUBLIC_KEY } from '../auth/public.decorator.js';
 import type { HealthCheck } from './health-check.interface.js';
 import { HEALTH_ROUTE_EXCLUSIONS } from './health.constant.js';
 import { HealthController } from './health.controller.js';
+import type { ServerStopService } from './server-stop.service.js';
 
 const buildController = (checks: HealthCheck[], startupChecks: HealthCheck[] = checks): HealthController =>
-    new HealthController(checks, startupChecks);
+    new HealthController(checks, startupChecks, { isStopping: () => false } as ServerStopService);
 
 const passingCheck = (name: string): HealthCheck => ({
     name,
