@@ -30,3 +30,12 @@ export const HEALTH_ROUTE_EXCLUSIONS: readonly RouteInfo[] = [
     { path: HEALTH_READINESS_ROUTE, method: RequestMethod.GET },
     { path: HEALTH_STARTUP_ROUTE, method: RequestMethod.GET },
 ];
+
+/** Injection token for how long open requests may take once a stop has begun, in milliseconds. */
+export const SERVER_STOP_LIMIT_MS = Symbol('IVERI_SERVER_STOP_LIMIT_MS');
+
+/**
+ * Eight seconds: under the ten a container platform usually waits before it kills the process, so the
+ * process still closes its own connections. ECS waits thirty.
+ */
+export const DEFAULT_SERVER_STOP_LIMIT_MS = 8_000;

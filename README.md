@@ -279,6 +279,26 @@ in the next:
 app.setGlobalPrefix('api', { exclude: [...HEALTH_ROUTE_EXCLUSIONS] });
 ```
 
+### A server told to stop answers what is open, and ends
+
+Closing a Node server refuses new connections and closes the idle ones, but a connection in use stays open and takes the
+next request as if nothing had happened. A caller that never pauses keeps such a process alive until the platform kills
+it, in the middle of an answer: for identity that was a session renewal whose answer never arrived, and a person signed
+out. `HealthModule` therefore also ends the server, and a service needs no line for it beyond `enableShutdownHooks()`:
+
+- **Every answer says `Connection: close`** once the stop has begun, so its connection takes no further request.
+- **`/health/ready` is 503** from the same moment, for whoever still asks over an open connection, or while background
+  work finishes. A new connection is refused as soon as the listener closes, which a load balancer counts as down too.
+  There is no delay between the two: ECS stops sending before it signals. A platform that signals first needs a pause
+  of its own (Kubernetes: a `preStop`).
+- **Open answers have `stopLimitMs`, 8 seconds by default**, long ones such as a file included. What is still open then
+  is cut, so that the process closes its database and Redis itself. The platform has to wait longer than this before it
+  kills the process. Nest's `forceCloseConnections` is wrong here: it cuts open answers at once.
+- **A websocket is not waited for.** It has no end of its own; the gateway closes it at the stop and the client connects
+  again, as before. The limit does not touch it either.
+- **Work that has to be waited for belongs in `beforeApplicationShutdown`**, never in `onModuleDestroy`: the stop begins
+  there, and Nest runs those hooks one module after the other.
+
 ## `auth/` — verifying an identity token
 
 `AuthModule`, `AccessTokenService`, `AuthGuard`, `PermissionGuard`, `@RequirePermission()`,
