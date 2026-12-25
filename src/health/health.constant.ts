@@ -35,7 +35,7 @@ export const HEALTH_ROUTE_EXCLUSIONS: readonly RouteInfo[] = [
 export const SERVER_STOP_LIMIT_MS = Symbol('IVERI_SERVER_STOP_LIMIT_MS');
 
 /**
- * Eight seconds: under the ten a container platform usually waits before it kills the process, so the
- * process still closes its own connections. ECS waits thirty.
+ * Eight seconds, for a platform that waits at least ten before it kills the process; ECS waits thirty.
+ * Say the waiting time explicitly where it matters: Docker Desktop was measured to wait only three.
  */
 export const DEFAULT_SERVER_STOP_LIMIT_MS = 8_000;

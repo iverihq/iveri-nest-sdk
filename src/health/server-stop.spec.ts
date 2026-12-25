@@ -211,13 +211,12 @@ describe('A server told to stop', () => {
         expect(await open).toBe('cut');
     });
 
-    it('leaves a websocket to whoever owns it, past the limit too', async () => {
-        await start({ stopLimitMs: 50 });
+    it('leaves a websocket to whoever owns it, and cuts it at the limit when nobody closed it', async () => {
+        await start({ stopLimitMs: 400 });
         const server = app.getHttpServer();
-        const sockets: Socket[] = [];
 
         server.on('upgrade', (_request: IncomingMessage, socket: Socket) => {
-            sockets.push(socket);
+            socket.on('error', () => undefined);
             socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n');
             socket.pipe(socket);
         });
@@ -229,16 +228,16 @@ describe('A server told to stop', () => {
             headers: { connection: 'Upgrade', upgrade: 'echo' },
         }).end();
         const [, client] = (await once(upgrade, 'upgrade')) as [IncomingMessage, Socket];
+
+        client.on('error', () => undefined);
         const stopped = app.close();
 
-        await wait(200);
+        await wait(100);
         client.write('still here');
         const [echoed] = (await once(client, 'data')) as [Buffer];
 
         expect(echoed.toString()).toBe('still here');
-
-        sockets.forEach((socket) => socket.destroy());
-        await stopped;
+        expect(await endsWithin(stopped, 1_000)).toBe(true);
     });
 
     it('takes no new connection once the stop goes on', async () => {

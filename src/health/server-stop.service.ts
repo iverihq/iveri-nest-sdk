@@ -1,4 +1,5 @@
 import type { Server, ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 
 import {
     Inject,
@@ -22,12 +23,12 @@ import { SERVER_STOP_LIMIT_MS } from './health.constant.js';
  *
  * - every answer carries `Connection: close`, so its connection takes no further request;
  * - readiness is 503, for a load balancer asking over a connection it already has;
- * - answers still open after the limit are cut, so that the process ends by itself: its database and
+ * - what is still open after the limit is cut, a websocket too, so that the process ends by itself: its database and
  *   Redis connections close and nothing is killed halfway.
  *
  * Nest does the rest, as before: it closes the listener, waits for the connections and only then
- * closes the database and Redis. A websocket is not touched here. It has no end to wait for, so its
- * own gateway says goodbye at the stop and the client connects again.
+ * closes the database and Redis. A websocket has no end to wait for, so closing it at the stop is its
+ * adapter's work; one that nobody closed is cut at the limit, and its client connects again.
  *
  * Part of `HealthModule`, so a service has it without a line of its own. It begins in `onModuleDestroy`,
  * which Nest runs in every module before the next step: work that has to be **waited for** belongs in
@@ -39,6 +40,9 @@ export class ServerStopService implements OnApplicationBootstrap, OnModuleDestro
 
     /** Answers not finished yet. Those under way when the stop begins have to learn about it too. */
     private readonly open = new Set<ServerResponse>();
+
+    /** Every connection, a websocket included: Node's own list forgets one that was upgraded. */
+    private readonly connections = new Set<Socket>();
 
     private isStoppingNow = false;
 
@@ -54,8 +58,14 @@ export class ServerStopService implements OnApplicationBootstrap, OnModuleDestro
     }
 
     onApplicationBootstrap(): void {
+        const server = this.server();
+
         // First in line, so the header is set before a handler can send its answer.
-        this.server()?.prependListener('request', (_request, response: ServerResponse) => this.follow(response));
+        server?.prependListener('request', (_request, response: ServerResponse) => this.follow(response));
+        server?.on('connection', (socket: Socket) => {
+            this.connections.add(socket);
+            socket.once('close', () => this.connections.delete(socket));
+        });
     }
 
     onModuleDestroy(): void {
@@ -67,8 +77,12 @@ export class ServerStopService implements OnApplicationBootstrap, OnModuleDestro
         this.open.forEach((response) => this.endConnectionAfter(response));
 
         this.limit = setTimeout(() => {
-            this.logger.warn({ message: 'Cut the answers still open at the limit', count: this.open.size });
-            server.closeAllConnections();
+            this.logger.warn({
+                message: 'Cut what was still open at the limit',
+                requests: this.open.size,
+                connections: this.connections.size,
+            });
+            this.connections.forEach((socket) => socket.destroy());
         }, this.limitMs);
         this.limit.unref();
 

@@ -293,11 +293,20 @@ out. `HealthModule` therefore also ends the server, and a service needs no line 
   of its own (Kubernetes: a `preStop`).
 - **Open answers have `stopLimitMs`, 8 seconds by default**, long ones such as a file included. What is still open then
   is cut, so that the process closes its database and Redis itself. The platform has to wait longer than this before it
-  kills the process. Nest's `forceCloseConnections` is wrong here: it cuts open answers at once.
-- **A websocket is not waited for.** It has no end of its own; the gateway closes it at the stop and the client connects
-  again, as before. The limit does not touch it either.
+  kills the process, so say it explicitly: Docker Desktop was measured to wait only 3 seconds where nothing is set.
+  Nest's `forceCloseConnections` is wrong here: it cuts open answers at once.
+- **A websocket has no end to wait for, so its adapter closes it at the stop**, and the client connects again
+  (`chat-realtime`'s `RedisIoAdapter.close` is the example). An adapter that overrides `close` without closing the
+  sockets holds the server open; what nobody closed is cut at the limit too.
 - **Work that has to be waited for belongs in `beforeApplicationShutdown`**, never in `onModuleDestroy`: the stop begins
   there, and Nest runs those hooks one module after the other.
+- **What an open answer needs closes last**, in `onApplicationShutdown`: the SDK's `RedisModule` and TypeORM already do.
+  A client closed in `onModuleDestroy` fails the requests that still use it.
+- **Long background work must not count on the time after the limit.** It shares one clock with the open answers: with
+  the default limit and a platform that kills after 10 seconds, about 2 are left. So stop claiming at once
+  (`onModuleDestroy`), wait only for a step that ends within a few seconds (`beforeApplicationShutdown`), and split longer
+  work into claimed steps, each saved before the next, so that another process takes over what was not finished. Where a
+  step cannot be that short, give the container a longer grace period (`stop_grace_period`, ECS `stopTimeout`).
 
 ## `auth/` — verifying an identity token
 
