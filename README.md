@@ -1170,6 +1170,34 @@ query.andWhere(foldedLikeSql("m.first_name || ' ' || m.last_name", ':term'), { t
   the answer is right and the index does not narrow it. Create a production database with a UTF-8 locale.
 - Identifiers, emails and codes need none of this.
 
+## `pagination/` — a cursor that loses no row
+
+A list that grows while it is read is paged from its last row: the row's time, and its id to tell rows of one moment
+apart. Postgres keeps that time in microseconds and a JavaScript `Date` in milliseconds, and everything written in one
+transaction shares one `now()`. A cursor made from a `Date` therefore skips the rest of a bulk write without a word. So
+`encodeCursor` takes the time **as Postgres printed it**:
+
+```ts
+const { entities, raw } = await query
+    .addSelect('delivery.created_at::text', 'createdAtText')
+    .orderBy('delivery.created_at', 'DESC')
+    .addOrderBy('delivery.id', 'DESC')
+    .limit(limit + 1)
+    .getRawAndEntities<{ createdAtText: string }>();
+
+encodeCursor({ timestamp: raw[index].createdAtText, id: entities[index].id });
+```
+
+and the next page compares it inside the database, where an index on `(created_at, id)` still serves:
+
+```ts
+query.andWhere('(delivery.created_at, delivery.id) < (:timestamp::timestamptz, :id::uuid)', position);
+```
+
+`decodeCursor` answers `null` for a text that is not a cursor, and still reads the ISO time of an older one, so a tab
+left open over a deployment goes on. A column the service itself fills with `new Date()` holds whole milliseconds and
+needs none of this.
+
 ## `validation/` — a field that may be left out and may not be null
 
 ```ts
@@ -1221,6 +1249,6 @@ imported only when `redis: true`.
 
 ## What is deliberately not here yet
 
-`inbox/`, `lock/`, `http/` and `pagination/` are in the plan and unwritten. Per the
+`inbox/`, `lock/` and `http/` are in the plan and unwritten. Per the
 second-consumer rule, they get written in the service that first needs them and are pushed down
 here once proven by real use. Nothing is extracted in anticipation.

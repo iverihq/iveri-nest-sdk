@@ -8,6 +8,7 @@ export * from './exception/index.js';
 export * from './health/index.js';
 export * from './observability/index.js';
 export * from './outbox/index.js';
+export * from './pagination/index.js';
 export * from './rate-limit/index.js';
 export * from './redis/index.js';
 export * from './repository/index.js';
