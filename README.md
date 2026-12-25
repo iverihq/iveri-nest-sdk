@@ -1138,6 +1138,13 @@ The decisions carried over, each of which someone will be tempted to undo:
   exactly when the processor stops, and a vanishing series makes "drained" and "cannot read the
   table" indistinguishable — the one distinction a dead-letter alert is built on.
 
+**Known and not repaired: a stop does not wait for the cycle under way.** `stop()` only ends the timer. What `publish` had
+handed over when the database closed stays `processing` and is published again after `claimTimeoutMs`. A receiver that
+knows the row's id as an idempotency key takes it once, and every email, SMS and webhook submission carries one. Two
+publishers have no such receiver: `chat-api`'s phone notifications and `hr-api`'s Slack posts. Before either gets a real
+account, `stop()` should stop claiming, wait for the row in hand, give the rest of the batch back without spending an
+attempt, and be awaited in `beforeApplicationShutdown`, as `iveri-notification-api`'s `PollingProcessor` does.
+
 **Four other queues in the fleet are deliberately not this**, and the distinction is worth
 keeping: this is for a **durable publish intent**, not for every table something claims rows from.
 
