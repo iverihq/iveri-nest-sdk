@@ -1,5 +1,7 @@
 import type { UUID } from '@iveri/contracts';
 
+import { finishBeforeStop } from '../health/index.js';
+
 import { OutboxEventStatus } from './outbox-event-status.enum.js';
 import type { OutboxEventEntity } from './outbox-event.entity.js';
 import { nextOutboxAttemptAt } from './outbox-retry.util.js';
@@ -36,6 +38,8 @@ export interface OutboxEventStore<TEntity extends OutboxEventEntity> {
         isDeadLetter: boolean;
         lastError: string;
     }): Promise<boolean>;
+    /** Gives claimed rows back untried. */
+    release(events: readonly TEntity[]): Promise<void>;
 }
 
 /** Just enough of a logger to report a lost lease and a dead letter; `nestjs-pino` satisfies it. */
@@ -73,12 +77,14 @@ export interface OutboxProcessorOptions<TEntity extends OutboxEventEntity> {
  * interval may also be armed, and two overlapping cycles would have the manual one silently
  * claim nothing and the assertion read an untouched row. Conduit shipped exactly that flake.
  *
- * Call {@link start} from `onModuleInit` and {@link stop} from `onModuleDestroy`.
+ * Call {@link start} from `onModuleInit` and {@link stop} from `onModuleDestroy`. The wait for the event in hand needs
+ * no line: `HealthModule` waits for every cycle under way before the database closes.
  */
 export class OutboxProcessor<TEntity extends OutboxEventEntity> {
     private timer: NodeJS.Timeout | null = null;
 
-    private isRunning = false;
+    /** The cycle under way. A stop is said to it alone, so a suite may still drive {@link runCycle} by hand afterwards. */
+    private cycle: { isStopped: boolean } | null = null;
 
     constructor(private readonly options: OutboxProcessorOptions<TEntity>) {}
 
@@ -96,27 +102,48 @@ export class OutboxProcessor<TEntity extends OutboxEventEntity> {
         this.timer.unref();
     }
 
+    /** Begins no further cycle; the one under way ends after the event in its hands and gives the rest back. */
     stop(): void {
         if (this.timer) clearInterval(this.timer);
         this.timer = null;
+        if (this.cycle) this.cycle.isStopped = true;
     }
 
-    /** Returns how many rows were claimed, which is what a test asserts against. */
+    /** Returns how many events were taken on, which is what a test asserts against. */
     async runCycle(): Promise<number> {
-        if (this.isRunning) return 0;
-        this.isRunning = true;
-        try {
-            const config = this.options.config();
-            const batch = await this.options.repository.claimDueBatch({
-                batchSize: config.batchSize,
-                claimTimeoutMs: config.claimTimeoutMs,
-            });
-            for (const event of batch) await this.process(event, config);
+        if (this.cycle) return 0;
 
-            return batch.length;
-        } finally {
-            this.isRunning = false;
+        const cycle = { isStopped: false };
+
+        this.cycle = cycle;
+        const running = this.drain(cycle).finally(() => {
+            this.cycle = null;
+        });
+
+        finishBeforeStop(running);
+
+        return running;
+    }
+
+    private async drain(cycle: { isStopped: boolean }): Promise<number> {
+        const config = this.options.config();
+        const batch = await this.options.repository.claimDueBatch({
+            batchSize: config.batchSize,
+            claimTimeoutMs: config.claimTimeoutMs,
+        });
+
+        for (const [index, event] of batch.entries()) {
+            if (cycle.isStopped) {
+                // Another process takes these at once, instead of after the claim has run out.
+                await this.options.repository.release(batch.slice(index));
+
+                return index;
+            }
+
+            await this.process(event, config);
         }
+
+        return batch.length;
     }
 
     private async process(event: TEntity, config: OutboxProcessorConfig): Promise<void> {

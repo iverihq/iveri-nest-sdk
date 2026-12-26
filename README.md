@@ -299,7 +299,8 @@ out. `HealthModule` therefore also ends the server, and a service needs no line 
   (`chat-realtime`'s `RedisIoAdapter.close` is the example). An adapter that overrides `close` without closing the
   sockets holds the server open; what nobody closed is cut at the limit too.
 - **Work that has to be waited for belongs in `beforeApplicationShutdown`**, never in `onModuleDestroy`: the stop begins
-  there, and Nest runs those hooks one module after the other.
+  there, and Nest runs those hooks one module after the other. `finishBeforeStop(promise)` does the waiting for a piece
+  of work without a hook of its own; every `OutboxProcessor` cycle is given to it.
 - **What an open answer needs closes last**, in `onApplicationShutdown`: the SDK's `RedisModule` and TypeORM already do.
   A client closed in `onModuleDestroy` fails the requests that still use it.
 - **Long background work must not count on the time after the limit.** It shares one clock with the open answers: with
@@ -1138,12 +1139,13 @@ The decisions carried over, each of which someone will be tempted to undo:
   exactly when the processor stops, and a vanishing series makes "drained" and "cannot read the
   table" indistinguishable — the one distinction a dead-letter alert is built on.
 
-**Known and not repaired: a stop does not wait for the cycle under way.** `stop()` only ends the timer. What `publish` had
-handed over when the database closed stays `processing` and is published again after `claimTimeoutMs`. A receiver that
-knows the row's id as an idempotency key takes it once, and every email, SMS and webhook submission carries one. Two
-publishers have no such receiver: `chat-api`'s phone notifications and `hr-api`'s Slack posts. Before either gets a real
-account, `stop()` should stop claiming, wait for the row in hand, give the rest of the batch back without spending an
-attempt, and be awaited in `beforeApplicationShutdown`, as `iveri-notification-api`'s `PollingProcessor` does.
+**A stop ends after the event in hand, and a service needs no line for it.** `stop()` in `onModuleDestroy` tells the cycle
+under way to end: the event being published is finished and written down, the rest of the batch goes back untried, with
+no attempt spent, and another process takes it at once. `HealthModule` waits for that before the database closes, no
+longer than `stopLimitMs`. Before 0.39.0 the database closed under the cycle, the event stayed `processing` and went out
+a second time after `claimTimeoutMs`. That still happens after a crash, and when a receiver takes longer than the limit,
+so the row's id stays the idempotency key. A cycle driven by hand after `stop()` runs in full: the e2e suites do that to
+quiet the timer.
 
 **Four other queues in the fleet are deliberately not this**, and the distinction is worth
 keeping: this is for a **durable publish intent**, not for every table something claims rows from.

@@ -37,6 +37,7 @@ const harness = (
         claimDueBatch: vi.fn().mockResolvedValue(options.batch ?? [event()]),
         markPublished: vi.fn().mockResolvedValue(true),
         recordFailure: vi.fn().mockResolvedValue(true),
+        release: vi.fn().mockResolvedValue(undefined),
     };
     const logger = { warn: vi.fn(), error: vi.fn() };
     const processor = new OutboxProcessor<OutboxEventEntity>({
@@ -174,5 +175,45 @@ describe('OutboxProcessor', () => {
         processor.stop();
 
         expect(repository.claimDueBatch).not.toHaveBeenCalled();
+    });
+
+    describe('told to stop in the middle of a batch', () => {
+        const batch = ['1', '2', '3'].map((digit) =>
+            event({ id: `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa${digit}` as OutboxEventEntity['id'] }),
+        );
+
+        it('finishes the event in its hands and gives the others back untried', async () => {
+            const publish = vi.fn().mockImplementation(() => Promise.resolve(processor.stop()));
+            const { processor, repository } = harness({ batch, publish });
+
+            await expect(processor.runCycle()).resolves.toBe(1);
+
+            expect(publish).toHaveBeenCalledTimes(1);
+            expect(repository.markPublished).toHaveBeenCalledTimes(1);
+            expect(repository.recordFailure).not.toHaveBeenCalled();
+            expect(repository.release).toHaveBeenCalledExactlyOnceWith(batch.slice(1));
+        });
+
+        it('gives back a batch whose claim arrives after the stop', async () => {
+            const publish = vi.fn();
+            const { processor, repository } = harness({ batch, publish });
+            const cycle = processor.runCycle();
+
+            processor.stop();
+
+            await expect(cycle).resolves.toBe(0);
+            expect(publish).not.toHaveBeenCalled();
+            expect(repository.release).toHaveBeenCalledExactlyOnceWith(batch);
+        });
+
+        it('still runs a cycle driven by hand afterwards, as the e2e suites do', async () => {
+            const { processor, repository } = harness({ batch });
+
+            processor.start();
+            processor.stop();
+
+            await expect(processor.runCycle()).resolves.toBe(3);
+            expect(repository.release).not.toHaveBeenCalled();
+        });
     });
 });
