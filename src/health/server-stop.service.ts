@@ -5,6 +5,7 @@ import {
     Inject,
     Injectable,
     Logger,
+    type BeforeApplicationShutdown,
     type OnApplicationBootstrap,
     type OnApplicationShutdown,
     type OnModuleDestroy,
@@ -12,6 +13,7 @@ import {
 import { HttpAdapterHost } from '@nestjs/core';
 
 import { SERVER_STOP_LIMIT_MS } from './health.constant.js';
+import { workInHandEnded } from './work-in-hand.util.js';
 
 /**
  * Lets a server that was told to stop answer what is open, and then end.
@@ -24,7 +26,9 @@ import { SERVER_STOP_LIMIT_MS } from './health.constant.js';
  * - every answer carries `Connection: close`, so its connection takes no further request;
  * - readiness is 503, for a load balancer asking over a connection it already has;
  * - what is still open after the limit is cut, a websocket too, so that the process ends by itself: its database and
- *   Redis connections close and nothing is killed halfway.
+ *   Redis connections close and nothing is killed halfway;
+ * - work given to `finishBeforeStop` is waited for, no longer than the same limit. Every `OutboxProcessor` gives its
+ *   cycles there, so that what it has sent is written down before the database closes.
  *
  * Nest does the rest, as before: it closes the listener, waits for the connections and only then
  * closes the database and Redis. A websocket has no end to wait for, so closing it at the stop is its
@@ -35,7 +39,9 @@ import { SERVER_STOP_LIMIT_MS } from './health.constant.js';
  * `beforeApplicationShutdown`, or it would hold the beginning of the stop back.
  */
 @Injectable()
-export class ServerStopService implements OnApplicationBootstrap, OnModuleDestroy, OnApplicationShutdown {
+export class ServerStopService
+    implements OnApplicationBootstrap, OnModuleDestroy, BeforeApplicationShutdown, OnApplicationShutdown
+{
     private readonly logger = new Logger(ServerStopService.name);
 
     /** Answers not finished yet. Those under way when the stop begins have to learn about it too. */
@@ -87,6 +93,12 @@ export class ServerStopService implements OnApplicationBootstrap, OnModuleDestro
         this.limit.unref();
 
         this.logger.log({ message: 'Stopping; open requests are answered first', open: this.open.size });
+    }
+
+    async beforeApplicationShutdown(): Promise<void> {
+        if (await workInHandEnded(this.limitMs)) return;
+
+        this.logger.warn({ message: 'Background work outlasted the limit; it may be done again by another process' });
     }
 
     /** Runs once Nest has closed the server, so every connection is gone by now. */

@@ -112,6 +112,21 @@ export abstract class OutboxEventRepository<TEntity extends OutboxEventEntity & 
         });
     }
 
+    /**
+     * Gives rows back that were claimed and never tried, for a worker that has to stop. They stay due and no attempt is
+     * counted. A row whose claim somebody else holds by now is left alone.
+     */
+    async release(events: readonly TEntity[]): Promise<void> {
+        for (const event of events) {
+            if (!event.claimToken) continue;
+
+            await this.updateClaimed(
+                { id: event.id, tenantId: event.tenantId, claimToken: event.claimToken },
+                { status: OutboxEventStatus.PENDING, claimedAt: null, claimToken: null },
+            );
+        }
+    }
+
     /** Returns false when the claim was already taken over, which means another attempt owns it. */
     async markPublished(dto: { id: UUID; tenantId: UUID; claimToken: UUID }): Promise<boolean> {
         return this.updateClaimed(dto, {
